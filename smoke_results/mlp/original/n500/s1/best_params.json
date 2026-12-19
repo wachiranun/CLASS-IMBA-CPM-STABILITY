@@ -1,0 +1,7 @@
+{
+  "model__alpha": 0.1,
+  "model__hidden_layer_sizes": [
+    16
+  ],
+  "model__learning_rate_init": 0.001
+}
