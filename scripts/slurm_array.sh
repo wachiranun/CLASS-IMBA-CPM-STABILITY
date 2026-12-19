@@ -26,7 +26,10 @@ mkdir -p logs
 if command -v module >/dev/null 2>&1; then
     module load anaconda3 >/dev/null 2>&1 || true
 fi
-if [ -f "$HOME/miniconda3/etc/profile.d/conda.sh" ]; then
+if command -v conda >/dev/null 2>&1; then
+    # shellcheck disable=SC1091
+    source "$(conda info --base)/etc/profile.d/conda.sh"
+elif [ -f "$HOME/miniconda3/etc/profile.d/conda.sh" ]; then
     # shellcheck disable=SC1091
     source "$HOME/miniconda3/etc/profile.d/conda.sh"
 elif [ -f "$HOME/anaconda3/etc/profile.d/conda.sh" ]; then
@@ -36,7 +39,9 @@ elif [ -f "$HOME/miniforge3/etc/profile.d/conda.sh" ]; then
     # shellcheck disable=SC1091
     source "$HOME/miniforge3/etc/profile.d/conda.sh"
 fi
+set +u
 conda activate imbstab
+set -u
 
 export OMP_NUM_THREADS=1
 export MKL_NUM_THREADS=1
