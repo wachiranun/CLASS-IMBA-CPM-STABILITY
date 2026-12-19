@@ -1,0 +1,2 @@
+size,n,n_samples,n_events_per_sample,rho_bar,rho_min,rho_max,sd_adjust_denom,se_multiplier,usage_min,usage_max,usage_events_min,usage_events_max,usage_nonevents_min,usage_nonevents_max
+500,500,2,35,0.0,0.0,0.0,1.0,0.7071067811865476,0,1,0,1,0,1

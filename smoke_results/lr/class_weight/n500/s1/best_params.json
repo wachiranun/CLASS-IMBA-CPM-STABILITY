@@ -1,0 +1,10 @@
+{
+  "model__C": 0.1,
+  "model__class_weight": {
+    "0": 1,
+    "1": 2
+  },
+  "model__l1_ratio": 0.25,
+  "model__penalty": "elasticnet",
+  "model__solver": "saga"
+}

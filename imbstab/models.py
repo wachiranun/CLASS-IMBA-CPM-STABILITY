@@ -57,9 +57,7 @@ class FocalObjective:
     FL(p, y) = -y (1-p)^g log p - (1-y) p^g log(1-p), with p = sigmoid(margin)
     and no alpha class-weighting term (that axis belongs to the class_weight
     arm). Returns per-sample gradient and Hessian w.r.t. the margin; g=0
-    recovers plain log loss. The Hessian is clipped at a small positive floor
-    because focal loss is not convex in the margin everywhere and XGBoost
-    requires positive curvature for its Newton step.
+    recovers plain log loss.
     """
 
     def __init__(self, gamma: float):
@@ -73,12 +71,10 @@ class FocalObjective:
         log_p = np.log(np.clip(p, eps, 1.0))
         log_1p = np.log(np.clip(1.0 - p, eps, 1.0))
 
-        # d/dx of the y=1 term, and its second derivative.
         grad1 = g * p * (1 - p) ** g * log_p - (1 - p) ** (g + 1)
         hess1 = p * (1 - p) ** g * (
             g * ((1 - p - g * p) * log_p + (1 - p)) + (g + 1) * (1 - p)
         )
-        # y=0 term by the symmetry p <-> 1-p, x <-> -x.
         grad0 = p ** (g + 1) - g * (1 - p) * p ** g * log_1p
         hess0 = (1 - p) * p ** g * (
             g * ((p - g * (1 - p)) * log_1p + p) + (g + 1) * p
@@ -93,13 +89,7 @@ class FocalObjective:
 
 
 class FocalXGBClassifier(XGBClassifier):
-    """XGBClassifier trained with the focal objective; gamma is searchable.
-
-    predict_proba applies the sigmoid to the raw margin explicitly rather than
-    trusting the booster's transform, which is undefined for custom
-    objectives. base_score is pinned to 0.5 (zero margin) so the additive
-    model starts from p=0.5 in every fit.
-    """
+    """XGBClassifier trained with the focal objective; gamma is searchable."""
 
     def __init__(self, *, focal_gamma: float = 2.0, **kwargs):
         kwargs.setdefault("base_score", 0.5)
@@ -107,8 +97,6 @@ class FocalXGBClassifier(XGBClassifier):
         self.focal_gamma = focal_gamma
 
     def get_xgb_params(self):
-        # focal_gamma is consumed here, not by the booster; dropping it
-        # silences the per-fit "parameter not used" warning.
         params = super().get_xgb_params()
         params.pop("focal_gamma", None)
         return params
@@ -132,17 +120,17 @@ def build_estimator(family: str, pathway: str = "original"):
     if family == "lr":
         return LogisticRegression(random_state=rs, max_iter=1000)
     if family == "rf":
-        # min_samples_leaf is a fixed floor, not a searched knob: sklearn
-        # enforces it jointly with the searched min_weight_fraction_leaf, and
-        # it is what stops a weighted or small-n cell from reaching leaves of
-        # one or two patients (see config.RF_MIN_SAMPLES_LEAF_FLOOR).
         return RandomForestClassifier(
             random_state=rs,
             n_jobs=1,
             min_samples_leaf=config.RF_MIN_SAMPLES_LEAF_FLOOR,
         )
     if family == "mlp":
-        return MLPClassifier(random_state=rs, max_iter=1000, early_stopping=True)
+        return MLPClassifier(
+            random_state=rs,
+            max_iter=config.MLP_MAX_ITER,
+            early_stopping=config.MLP_EARLY_STOPPING,
+        )
     if family == "xgb":
         if pathway == "focal":
             return FocalXGBClassifier(
@@ -168,9 +156,38 @@ def build_pipeline(family: str, pathway: str) -> Pipeline:
 
 def _balanced_ratio(y: pd.Series) -> float:
     """n_negative / n_positive — XGBoost's analogue of class_weight='balanced'."""
-    pos = int((y == 1).sum())
-    neg = int((y == 0).sum())
+    y_arr = np.asarray(y)
+    pos = int((y_arr == 1).sum())
+    neg = int((y_arr == 0).sum())
     return neg / pos if pos else 1.0
+
+
+def extract_effective_weight(
+    family: str,
+    pathway: str,
+    best_params: dict,
+    y_train,
+) -> float:
+    """Return the effective positive-to-negative class weight multiplier w.
+
+    Used for the OOB prior-probability correction sensitivity analysis (§8.7)
+    in the class_weight pathway: logit(p') = logit(p) - ln(w).
+    Returns 1.0 for all other pathways.
+    """
+    if pathway != "class_weight":
+        return 1.0
+    if family in ("lr", "rf"):
+        cw = best_params.get("model__class_weight")
+        if cw in ("balanced", "balanced_subsample"):
+            return _balanced_ratio(y_train)
+        if isinstance(cw, dict):
+            w0 = float(cw.get(0, 1.0))
+            w1 = float(cw.get(1, 1.0))
+            return w1 / w0 if w0 > 0 else 1.0
+        return 1.0
+    if family == "xgb":
+        return float(best_params.get("model__scale_pos_weight", 1.0))
+    return 1.0
 
 
 def _prefixed(grid, prefix="model__"):
@@ -180,11 +197,7 @@ def _prefixed(grid, prefix="model__"):
 
 
 def build_param_grid(family: str, pathway: str, y: pd.Series):
-    """Hyperparameter grid for GridSearchCV over the pipeline.
-
-    For the class_weight pathway, weighting parameters are crossed with the
-    family's base grid (LR, RF and XGB; MLP has no class-weight option).
-    """
+    """Hyperparameter grid for GridSearchCV over the pipeline."""
     if family == "lr":
         base = [dict(g) for g in config.LR_GRID]
     elif family == "rf":

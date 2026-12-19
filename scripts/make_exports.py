@@ -1,188 +1,350 @@
-"""Build analysis exports from stored cell results (no recomputation).
+"""Build analysis exports from stored cell results (no recomputation, v6).
 
-Outputs (exports/):
-- discrimination_long.csv  : one row per (family, pathway, size, bootstrap);
-  apparent/test/optimism/out-of-bag for every metric. Long format for
-  mixed-model analysis (family, pathway, size as factors; bootstrap_id for
-  pairing).
-- estimator_comparison.csv : one row per cell; the optimism-corrected
-  estimate next to the honest out-of-bag one, with the pre-specified
-  divergence flag.
-- stability_individual.csv : per-individual MAPE and CII per cell.
-- stability_summary.csv    : per-cell summaries of MAPE/CII distributions.
-- smd_long.csv             : per-bootstrap SMD per predictor (data-level cells).
+Produces all files required by analysis/make_figures.R (§9.9), hyperparameter
+selection/stability tables (§6), training failures (§7), and the full-cohort
+200-vs-500 comparison (§3, §10). Contains NO AUPRC metrics.
 
-Run any time; exports cover whichever cells are complete.
+Outputs (EXPORTS_DIR, default exports/):
+- replicate_long.csv
+- sample_level.csv
+- overlap_summary.csv
+- subsample_manifest.csv
+- stability_individual.parquet   (landmark sizes only)
+- smd_long.csv                   (data-level pathways only)
+- hyperparameter_selection.csv
+- hyperparameter_stability.csv
+- training_failures.csv
+- full_cohort_200_vs_500.csv     (if n=40830 has >200 replicates stored)
 """
 
-import json
+import shutil
 import sys
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from imbstab import config, io  # noqa: E402
-from imbstab.metrics import cii_per_individual, mape_per_individual  # noqa: E402
-
-METRICS = ["roc_auc", "auprc", "f1", "precision", "recall", "specificity", "npv"]
+from imbstab.metrics import cii_per_individual, mape_per_individual, thr_tag  # noqa: E402
 
 
-def discrimination_long() -> pd.DataFrame:
+def _boot_cols(df: pd.DataFrame, max_boot: int | None = None) -> list[str]:
+    cols = [c for c in df.columns if c.startswith("prob_") and c != "prob_original"]
+    cols.sort(key=lambda c: int(c.split("_", 1)[1]))
+    if max_boot is not None:
+        cols = cols[:max_boot]
+    return cols
+
+
+def export_replicate_long(cells: list[tuple]) -> pd.DataFrame:
     frames = []
-    for family, pathway, size in io.completed_cells():
-        df = io.load_bootstrap_metrics(family, pathway, size).copy()
-        for m in METRICS:
-            df[f"optimism_{m}"] = df[f"apparent_{m}"] - df[f"test_{m}"]
-        df.insert(0, "family", family)
-        df.insert(1, "pathway", pathway)
-        df.insert(2, "size", size)
-        df.insert(3, "epp", config.EPP[size])
-        frames.append(df)
+    wanted_base = [
+        "replicate",
+        "oob_auroc",
+        "apparent_auroc",
+        "test_auroc",
+        "optimism_auroc",
+    ]
+    thr_cols = [
+        f"{p}_{thr_tag(thr)}"
+        for thr in config.THRESHOLDS
+        for p in ("tp", "fp", "tn", "fn")
+    ]
+    for family, pathway, size, sid in cells:
+        df = io.load_bootstrap_metrics(family, pathway, size, sid)
+        cols = [c for c in wanted_base + thr_cols if c in df.columns]
+        part = df[cols].copy()
+        part.insert(0, "family", family)
+        part.insert(1, "pathway", pathway)
+        part.insert(2, "size", int(size))
+        part.insert(3, "subsample_id", int(sid))
+        frames.append(part)
     return pd.concat(frames, ignore_index=True)
 
 
-def estimator_comparison() -> pd.DataFrame:
-    """Primary (optimism-corrected) against honest out-of-bag, per cell.
-
-    Pre-specified reporting rule: the optimism-corrected estimate is primary
-    and the out-of-bag estimate is a validity check. Where they diverge by
-    more than config.OOB_DIVERGENCE_DELTA the divergence is a result, not a
-    nuisance, and both estimates are reported for that stratum.
-
-    corrected = apparent(developed model) - mean bootstrap optimism, the
-    standard bootstrap optimism correction. Row -1 holds the developed
-    model, so it is excluded from the bootstrap means.
-    """
+def export_sample_level(cells: list[tuple]) -> pd.DataFrame:
     rows = []
-    for family, pathway, size in io.completed_cells():
-        df = io.load_bootstrap_metrics(family, pathway, size)
-        dev = df[df["bootstrap_id"] == -1].iloc[0]
-        boot = df[df["bootstrap_id"] >= 0]
-
-        manifest = json.loads(
-            (io.cell_dir(family, pathway, size) / "manifest.json").read_text()
-        )
+    for family, pathway, size, sid in cells:
+        s = io.load_cell_summary(family, pathway, size, sid)
         row = {
             "family": family,
             "pathway": pathway,
-            "size": size,
-            "epp": config.EPP[size],
-            "apparent_roc_auc": dev["apparent_roc_auc"],
-            "mean_in_bag_fraction": boot["in_bag_fraction"].mean(),
-            "pi_original": manifest.get("pi_original"),
-            "pi_resampled": manifest.get("pi_resampled"),
-            "auc_sacrificed": manifest.get("auc_sacrificed"),
+            "size": int(size),
+            "subsample_id": int(sid),
+            "n_replicates_used": s.get("n_replicates_used"),
+            "n_valid_replicates": s.get("n_valid_replicates"),
+            "apparent_dev_auroc": s.get("apparent_dev_auroc"),
+            "oob_auroc": s.get("oob_auroc"),
+            "optcorr_auroc": s.get("optcorr_auroc"),
+            "oe_ratio": s.get("oe_ratio"),
+            "cal_slope": s.get("cal_slope"),
+            "ici": s.get("ici"),
+            "oe_ratio_pc": s.get("oe_ratio_pc"),
+            "cal_slope_pc": s.get("cal_slope_pc"),
+            "ici_pc": s.get("ici_pc"),
+            "mape_mean": s.get("mape_mean"),
+            "cii_005_mean": s.get("cii_005_mean"),
+            "cii_010_mean": s.get("cii_010_mean"),
+            "cii_015_mean": s.get("cii_015_mean"),
+            "high_risk_orig_005": s.get("high_risk_orig_005"),
+            "high_risk_orig_010": s.get("high_risk_orig_010"),
+            "high_risk_orig_015": s.get("high_risk_orig_015"),
+            "high_risk_oob_005": s.get("high_risk_oob_005"),
+            "high_risk_oob_010": s.get("high_risk_oob_010"),
+            "high_risk_oob_015": s.get("high_risk_oob_015"),
         }
-        for m in METRICS:
-            optimism = (boot[f"apparent_{m}"] - boot[f"test_{m}"]).mean()
-            corrected = dev[f"apparent_{m}"] - optimism
-            oob = boot[f"oob_{m}"].mean()
-            row[f"corrected_{m}"] = corrected
-            row[f"oob_{m}"] = oob
-            row[f"divergence_{m}"] = corrected - oob
-        row["diverges"] = bool(
-            abs(row["divergence_roc_auc"]) > config.OOB_DIVERGENCE_DELTA
-        )
+        for key in (
+            "oob_auroc_boot_sd",
+            "optimism_auroc_boot_sd",
+            "oob_oe_ratio_boot_sd",
+            "oob_cal_slope_boot_sd",
+            "oob_ici_boot_sd",
+            "oob_oe_ratio_pc_boot_sd",
+            "oob_cal_slope_pc_boot_sd",
+            "oob_ici_pc_boot_sd",
+        ):
+            if key in s:
+                row[key] = s[key]
         rows.append(row)
     return pd.DataFrame(rows)
 
 
-def stability_tables() -> tuple[pd.DataFrame, pd.DataFrame]:
-    individual_frames, summary_rows = [], []
-    for family, pathway, size in io.completed_cells():
-        probs = io.load_probabilities(family, pathway, size)
-        n_boot = len([c for c in probs.columns if c.startswith("prob_") and c != "prob_original"])
-        mape = mape_per_individual(probs, n_boot)
-        cii = cii_per_individual(probs, n_boot)
-        ind = pd.DataFrame(
-            {
-                "family": family,
-                "pathway": pathway,
-                "size": size,
-                "epp": config.EPP[size],
-                "prob_original": probs["prob_original"],
-                "mape": mape,
-                "cii": cii,
-            }
-        )
-        individual_frames.append(ind)
-        summary_rows.append(
-            {
-                "family": family,
-                "pathway": pathway,
-                "size": size,
-                "epp": config.EPP[size],
-                "mape_mean": mape.mean(),
-                "mape_std": mape.std(),
-                "mape_median": mape.median(),
-                "mape_max": mape.max(),
-                "cii_mean": cii.mean(),
-                "cii_median": cii.median(),
-                "cii_p95": cii.quantile(0.95),
-                "cii_max": cii.max(),
-            }
-        )
-    return (
-        pd.concat(individual_frames, ignore_index=True),
-        pd.DataFrame(summary_rows),
-    )
-
-
-def smd_long() -> pd.DataFrame:
+def export_stability_individual(cells: list[tuple]) -> pd.DataFrame | None:
     frames = []
-    for family, pathway, size in io.completed_cells(pathways=config.DATA_LEVEL_PATHWAYS):
-        df = io.load_smd(family, pathway, size)
-        long = df.melt(id_vars="bootstrap_id", var_name="predictor", value_name="smd")
+    for family, pathway, size, sid in cells:
+        if size not in config.LANDMARK_SIZES:
+            continue
+        prob_path = io.cell_dir(family, pathway, size, sid) / "probabilities.parquet"
+        if not prob_path.exists():
+            continue
+        probs = io.load_probabilities(family, pathway, size, sid)
+        bcols = _boot_cols(probs, max_boot=config.N_BOOTSTRAP_REPORTED)
+        p_orig = probs["prob_original"].to_numpy(dtype=np.float32)
+        p_mat = probs[bcols].to_numpy(dtype=np.float32)
+        frame = pd.DataFrame(
+            {
+                "family": family,
+                "pathway": pathway,
+                "size": np.int32(size),
+                "subsample_id": np.int16(sid),
+                "prob_original": p_orig,
+                "mape": mape_per_individual(p_orig, p_mat).astype(np.float32),
+                "cii_005": cii_per_individual(p_orig, p_mat, 0.05).astype(np.float32),
+                "cii_010": cii_per_individual(p_orig, p_mat, 0.10).astype(np.float32),
+                "cii_015": cii_per_individual(p_orig, p_mat, 0.15).astype(np.float32),
+            }
+        )
+        frames.append(frame)
+    return pd.concat(frames, ignore_index=True) if frames else None
+
+
+def export_smd_long(cells: list[tuple]) -> pd.DataFrame | None:
+    frames = []
+    for family, pathway, size, sid in cells:
+        if pathway not in config.DATA_LEVEL_PATHWAYS:
+            continue
+        smd_path = io.cell_dir(family, pathway, size, sid) / "smd_bootstrap.parquet"
+        if not smd_path.exists():
+            continue
+        df = io.load_smd(family, pathway, size, sid)
+        long = df.melt(id_vars="replicate", var_name="predictor", value_name="smd")
         long.insert(0, "family", family)
         long.insert(1, "pathway", pathway)
-        long.insert(2, "size", size)
-        long.insert(3, "epp", config.EPP[size])
+        long.insert(2, "size", int(size))
+        long.insert(3, "subsample_id", int(sid))
         frames.append(long)
-    return pd.concat(frames, ignore_index=True)
+    return pd.concat(frames, ignore_index=True) if frames else None
+
+
+def _is_numeric_str(val: str) -> float | None:
+    try:
+        v = float(val)
+        return v if np.isfinite(v) else None
+    except (TypeError, ValueError):
+        return None
+
+
+def export_hyperparameters(cells: list[tuple]) -> tuple[pd.DataFrame, pd.DataFrame]:
+    sel_rows = []
+    for family, pathway, size, sid in cells:
+        params = io.load_best_params(family, pathway, size, sid)
+        manifest = io.load_manifest(family, pathway, size, sid)
+        cv_score = manifest.get("best_cv_score")
+        for k, v in sorted(params.items()):
+            hp_name = k.split("__", 1)[1] if "__" in k else k
+            sel_rows.append(
+                {
+                    "size": int(size),
+                    "n": int(size),
+                    "subsample_id": int(sid),
+                    "family": family,
+                    "pathway": pathway,
+                    "hyperparameter": hp_name,
+                    "selected_value": str(v),
+                    "cv_score": cv_score,
+                }
+            )
+    sel_df = pd.DataFrame(sel_rows)
+
+    stab_rows = []
+    if not sel_df.empty:
+        grp_cols = ["size", "family", "pathway", "hyperparameter"]
+        for (size, family, pathway, hp), g in sel_df.groupby(grp_cols, sort=True):
+            vc = g["selected_value"].value_counts()
+            modal_val = str(vc.index[0])
+            modal_cnt = int(vc.iloc[0])
+            nums = [
+                x
+                for x in (_is_numeric_str(v) for v in g["selected_value"].tolist())
+                if x is not None
+            ]
+            # Only report numeric min/max if all values are numeric
+            if len(nums) == len(g):
+                min_v, max_v = float(min(nums)), float(max(nums))
+            else:
+                min_v, max_v = float("nan"), float("nan")
+            stab_rows.append(
+                {
+                    "size": int(size),
+                    "family": family,
+                    "pathway": pathway,
+                    "hyperparameter": hp,
+                    "modal_value": modal_val,
+                    "modal_count": modal_cnt,
+                    "n_samples": int(len(g)),
+                    "n_unique": int(g["selected_value"].nunique()),
+                    "min_value": min_v,
+                    "max_value": max_v,
+                }
+            )
+    stab_df = pd.DataFrame(stab_rows)
+    return sel_df, stab_df
+
+
+def export_training_failures(cells: list[tuple]) -> pd.DataFrame:
+    cols = ["family", "pathway", "size", "subsample_id", "replicate", "stage", "reason"]
+    rows = []
+    for family, pathway, size, sid in cells:
+        rows.extend(io.load_training_failures(family, pathway, size, sid))
+    return pd.DataFrame(rows, columns=cols)
+
+
+def export_full_cohort_comparison(cells: list[tuple]) -> pd.DataFrame | None:
+    metrics = [
+        "oob_auroc",
+        "optcorr_auroc",
+        "oe_ratio",
+        "cal_slope",
+        "ici",
+        "oe_ratio_pc",
+        "cal_slope_pc",
+        "ici_pc",
+        "sens_005",
+        "sens_010",
+        "sens_015",
+        "spec_005",
+        "spec_010",
+        "spec_015",
+        "ppv_005",
+        "ppv_010",
+        "ppv_015",
+        "npv_005",
+        "npv_010",
+        "npv_015",
+        "high_risk_oob_005",
+        "high_risk_oob_010",
+        "high_risk_oob_015",
+        "mape_mean",
+        "cii_005_mean",
+        "cii_010_mean",
+        "cii_015_mean",
+    ]
+    rows = []
+    for family, pathway, size, sid in cells:
+        if size != config.FULL_SIZE:
+            continue
+        s500 = io.load_cell_summary_500(family, pathway, size, sid)
+        if s500 is None:
+            continue
+        s200 = io.load_cell_summary(family, pathway, size, sid)
+        for m in metrics:
+            v200 = s200.get(m, float("nan"))
+            v500 = s500.get(m, float("nan"))
+            diff = (
+                abs(float(v200) - float(v500))
+                if v200 is not None
+                and v500 is not None
+                and np.isfinite(v200)
+                and np.isfinite(v500)
+                else float("nan")
+            )
+            rows.append(
+                {
+                    "family": family,
+                    "pathway": pathway,
+                    "metric": m,
+                    "value_200": v200,
+                    "value_500": v500,
+                    "abs_diff": diff,
+                }
+            )
+    return pd.DataFrame(rows) if rows else None
 
 
 def main() -> int:
     config.EXPORTS_DIR.mkdir(parents=True, exist_ok=True)
-    n_cells = len(list(io.completed_cells()))
-    if n_cells == 0:
-        print("No completed cells found — run experiments first.")
+    cells = list(io.completed_cells())
+    if not cells:
+        print(f"No completed cells found under {config.RESULTS_DIR}.")
         return 1
-    print(f"Exporting from {n_cells} completed cells...")
+    print(f"Exporting from {len(cells)} completed cells in {config.RESULTS_DIR}...")
 
-    discrimination_long().to_csv(
-        config.EXPORTS_DIR / "discrimination_long.csv", index=False
-    )
+    rep_df = export_replicate_long(cells)
+    rep_df.to_csv(config.EXPORTS_DIR / "replicate_long.csv", index=False)
+    print(f"  wrote replicate_long.csv ({len(rep_df):,} rows)")
 
-    comparison = estimator_comparison()
-    comparison.to_csv(config.EXPORTS_DIR / "estimator_comparison.csv", index=False)
-    n_div = int(comparison["diverges"].sum())
+    samp_df = export_sample_level(cells)
+    samp_df.to_csv(config.EXPORTS_DIR / "sample_level.csv", index=False)
+    print(f"  wrote sample_level.csv ({len(samp_df):,} rows)")
+
+    for fname in ("overlap_summary.csv", "subsample_manifest.csv"):
+        src = config.RESULTS_DIR / fname
+        if src.exists():
+            shutil.copy2(src, config.EXPORTS_DIR / fname)
+            print(f"  copied {fname}")
+
+    ind_df = export_stability_individual(cells)
+    if ind_df is not None:
+        ind_df.to_parquet(
+            config.EXPORTS_DIR / "stability_individual.parquet", index=False
+        )
+        print(f"  wrote stability_individual.parquet ({len(ind_df):,} rows)")
+
+    smd_df = export_smd_long(cells)
+    if smd_df is not None:
+        smd_df.to_csv(config.EXPORTS_DIR / "smd_long.csv", index=False)
+        print(f"  wrote smd_long.csv ({len(smd_df):,} rows)")
+
+    sel_df, stab_df = export_hyperparameters(cells)
+    sel_df.to_csv(config.EXPORTS_DIR / "hyperparameter_selection.csv", index=False)
+    stab_df.to_csv(config.EXPORTS_DIR / "hyperparameter_stability.csv", index=False)
     print(
-        f"  estimator divergence (> {config.OOB_DIVERGENCE_DELTA} AUROC): "
-        f"{n_div} of {len(comparison)} cells"
+        f"  wrote hyperparameter_selection.csv ({len(sel_df):,} rows) "
+        f"and hyperparameter_stability.csv ({len(stab_df):,} rows)"
     )
-    if n_div:
-        worst = comparison.reindex(
-            comparison["divergence_roc_auc"].abs().sort_values(ascending=False).index
-        ).head(10)
-        for _, r in worst.iterrows():
-            print(
-                f"    {r['family']}/{r['pathway']}/n{r['size']}: "
-                f"corrected={r['corrected_roc_auc']:.3f} "
-                f"oob={r['oob_roc_auc']:.3f} "
-                f"diff={r['divergence_roc_auc']:+.3f}"
-            )
 
-    individual, summary = stability_tables()
-    individual.to_csv(config.EXPORTS_DIR / "stability_individual.csv", index=False)
-    summary.to_csv(config.EXPORTS_DIR / "stability_summary.csv", index=False)
+    fail_df = export_training_failures(cells)
+    fail_df.to_csv(config.EXPORTS_DIR / "training_failures.csv", index=False)
+    print(f"  wrote training_failures.csv ({len(fail_df):,} rows)")
 
-    smd_cells = list(io.completed_cells(pathways=config.DATA_LEVEL_PATHWAYS))
-    if smd_cells:
-        smd_long().to_csv(config.EXPORTS_DIR / "smd_long.csv", index=False)
+    cmp_df = export_full_cohort_comparison(cells)
+    if cmp_df is not None:
+        cmp_df.to_csv(config.EXPORTS_DIR / "full_cohort_200_vs_500.csv", index=False)
+        print(f"  wrote full_cohort_200_vs_500.csv ({len(cmp_df):,} rows)")
 
-    print(f"Wrote exports to {config.EXPORTS_DIR}")
+    print(f"Done - exports written to {config.EXPORTS_DIR}")
     return 0
 
 

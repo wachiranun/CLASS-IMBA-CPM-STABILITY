@@ -1,0 +1,6 @@
+{
+  "model__C": 0.01,
+  "model__l1_ratio": 0,
+  "model__penalty": "elasticnet",
+  "model__solver": "saga"
+}

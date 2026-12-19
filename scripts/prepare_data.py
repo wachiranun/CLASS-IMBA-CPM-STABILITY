@@ -1,29 +1,64 @@
-"""Pre-generate all shared data caches. RUN ONCE BEFORE LAUNCHING JOB ARRAYS.
+"""Pre-generate all shared development-sample caches, manifest, and overlap summary.
 
-Development samples are cached files shared by every cell. If many array jobs
-start cold at the same time, they race to create the same caches; running this
-first (on the login node or as a single dependency job) makes all subsequent
-cell jobs read-only on shared data.
+RUN ONCE BEFORE LAUNCHING HPC JOBS so concurrent workers only read shared data.
 """
 
+import argparse
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from imbstab import config  # noqa: E402
-from imbstab.data import get_development_sample, load_gusto  # noqa: E402
+from imbstab.data import prepare_all_samples  # noqa: E402
 
 
 def main() -> int:
-    full = load_gusto()
-    print(f"GUSTO-I cached: {len(full)} rows, "
-          f"{int(full[config.OUTCOME].sum())} events")
-    for size in config.SAMPLE_SIZES:
-        X, y = get_development_sample(size)
-        print(f"dev sample n={size}: {len(X)} rows, {int(y.sum())} events "
-              f"(EPP {config.EPP[size]})")
-    print("All development samples cached — job arrays are safe to launch.")
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--sizes",
+        nargs="+",
+        type=int,
+        choices=config.SAMPLE_SIZES,
+        default=None,
+        help="subset of sample sizes (default: all 6 sizes)",
+    )
+    parser.add_argument(
+        "--n-samples",
+        type=int,
+        default=None,
+        help="override S for non-full sizes (for smoke tests only)",
+    )
+    parser.add_argument(
+        "--master-seed",
+        type=int,
+        default=config.MASTER_SEED,
+        help=f"master seed (default: {config.MASTER_SEED})",
+    )
+    args = parser.parse_args()
+
+    sizes = args.sizes if args.sizes is not None else config.SAMPLE_SIZES
+    sample_plan = {}
+    for n in sorted(sizes):
+        if n == config.FULL_SIZE:
+            sample_plan[n] = 1
+        elif args.n_samples is not None:
+            sample_plan[n] = args.n_samples
+        else:
+            sample_plan[n] = config.SAMPLE_PLAN[n]
+
+    manifest_df, overlap_df = prepare_all_samples(
+        sample_plan=sample_plan,
+        master_seed=args.master_seed,
+        save_to_disk=True,
+    )
+
+    print(
+        f"Prepared {len(manifest_df):,} manifest rows across "
+        f"{sum(sample_plan.values())} development samples "
+        f"in {config.RESULTS_DIR}"
+    )
+    print(overlap_df.to_string(index=False))
     return 0
 
 

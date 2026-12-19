@@ -1,136 +1,72 @@
-# Class Imbalance Corrections Failed to Enhance Discrimination, Model Calibration, and Prediction Stability: An Empirical Simulation Study Based on Clinical Dataset
+# Class Imbalance Corrections & Prediction Stability (v6 — HPC Erawan CMU)
 
-Source code for the simulation study reported in the manuscript above. The
-code develops clinical prediction models with four learning algorithms under
-seven ways of handling class imbalance, across eleven development sample
-sizes, and quantifies discrimination, calibration, and prediction stability
-of every combination with a paired bootstrap.
+Revised simulation study evaluating four model families (`lr`, `rf`, `mlp`, `xgb`) across seven imbalance-handling pathways (`original`, `class_weight`, `focal`, `smotenc`, `adasyn`, `smoteenn`, `smotetomek`; 24 applicable pairs) on the GUSTO-I cohort (`N = 40,830`, `2,851` events, 8 predictors), using the **development sample** as the unit of inference.
 
-## Study design
+## Key Design Changes (v6)
 
-- **Data**: the GUSTO-I trial dataset (40,830 patients, 2,851 thirty-day
-  deaths, eight predictors: age, ST elevation, hypertension, sex,
-  hypotension, tachycardia, previous myocardial infarction, systolic blood
-  pressure). The file `gusto_dataset.xlsx` is included in this repository.
-- **Model families**: penalized logistic regression (`lr`), random forest
-  (`rf`), multilayer perceptron (`mlp`), gradient boosting (`xgb`).
-- **Imbalance-correction pathways**: `original` (no correction),
-  `class_weight` (cost-sensitive learning), `focal` (focal loss, XGBoost
-  only), `smotenc`, `adasyn` (oversampling), `smoteenn`, `smotetomek`
-  (combined over- and under-sampling). Cells that cannot exist are declared
-  not applicable: MLP has no cost-sensitive option in scikit-learn, and only
-  XGBoost exposes a custom objective for focal loss.
-- **Sample-size ladder**: 500, 1,000, 2,000, 3,000, 6,000, 8,000, 12,000,
-  16,000, 24,000, 32,000 and 40,830 (full data). Development samples are
-  drawn by distribution-preserving stratified subsampling.
-- **Cell**: one (family, pathway, size) combination, the unit of computation
-  and checkpointing. The full factorial is 264 cells.
-- **Preprocessing**: continuous predictors are standardized before any
-  kNN-based resampling; the scaler is fit on training data only, inside
-  every cross-validation fold and every bootstrap.
-- **Tuning**: 10-fold grid search per cell. Resampling happens inside the
-  folds, so validation folds contain only original data. The refit criterion
-  is the prior-corrected Brier score: predicted risks are rescaled on the
-  logit scale to undo the resampler's prevalence shift before scoring, which
-  removes a confound that otherwise rewards interpolating candidates. Raw
-  Brier, AUROC, average precision and expected calibration error are
-  recorded for every candidate.
-- **Internal validation**: 500 bootstrap resamples, seeded identically in
-  every cell so all arms are compared on the same draws. Hyperparameters are
-  frozen from the cell's grid search; the full development process
-  (resampling and refit) is repeated in each bootstrap. Apparent, test,
-  optimism and out-of-bag metrics are recorded per bootstrap, together with
-  the test probability vector for stability, MAPE, CII and calibration.
-- **Sensitivity analysis**: the full grid search is repeated inside the
-  first 20 bootstraps in selected cells to bound what frozen tuning hides.
+- **Minimum-overlap stratified subsampling** (no post-draw KS selection):
+  - `S = 20` development samples at `n = 500, 1,000, 2,000, 6,000, 12,000` (balanced blocks; disjoint at 500/1,000/2,000; ~10.3% overlap at 6,000; ~25.8% overlap at 12,000)
+  - `S = 1` at full cohort `n = 40,830`
+  - Total: **101 development samples × 24 scenarios = 2,424 cells** (`MASTER_SEED = 20261217`)
+- **Paired bootstrap**: `B = 200` replicates per development sample below full cohort; `B = 500` stored at `n = 40,830` (first 200 reported, compared against 500). Seeded solely from `(MASTER_SEED, size, subsample_id, replicate)`.
+- **Primary estimator & metrics**: Honest **out-of-bag (OOB)** AUROC, OOB confusion counts (`TP, FP, TN, FN`) at risk thresholds `0.05`, `0.10` (primary), and `0.15`, pooled OOB calibration (`O/E ratio`, `cal_slope`, `ICI` via 5-knot RCS on `logit(clip(p, 1e-6, 1 - 1e-6))`), and individual stability (`MAPE`, `CII` at all 3 thresholds). **AUPRC has been removed.**
+- **Prior-probability correction sensitivity**: Applied offline to OOB predictions for the four data-level pathways (`pi_resampled` vs `pi_boot`) and `class_weight` (`-ln(w)` / effective prevalence); `focal` is uncorrected (`NaN`).
+- **MLP training rule**: `early_stopping=False`, `max_iter=500`, `alpha = [1e-4, 1e-3, 1e-2, 1e-1, 1.0]` (75 candidates), logging any exceptions / non-finite / constant predictions to `training_failures.csv`.
+- **Storage**: Per-individual `probabilities.parquet` saved in `float32` **only at landmark sizes** (`500, 2,000, 12,000, 40,830`; ~8 GB total). Default results directory is `results_v6/` (leaves any `results_v5/` untouched).
 
-## Repository layout
+## Repository Layout
 
 | Path | Contents |
 |---|---|
-| `imbstab/config.py` | Every design constant: factorial, sample sizes, grids, tuning rule, thresholds |
-| `imbstab/data.py` | Data loading and distribution-preserving subsampling |
-| `imbstab/models.py` | Estimators, pipelines, focal-loss objective, grid construction |
-| `imbstab/pathways.py` | Resampler factory for the data-level pathways |
-| `imbstab/tuning.py` | Multi-metric grid search and refit rule |
-| `imbstab/bootstrap.py` | Paired bootstrap internal validation for one cell |
-| `imbstab/metrics.py` | Performance, calibration, stability and balance metrics |
-| `imbstab/io.py` | Cell storage, checkpointing and manifests |
-| `scripts/prepare_data.py` | Builds the shared development-sample caches (run once) |
-| `scripts/run_experiment.py` | Checkpointed runner for any slice of the factorial |
-| `scripts/run_sensitivity.py` | Tuning-depth sensitivity analysis |
-| `scripts/check_manifests.py` | Post-hoc gate over cell manifests (interpolating fits, refit sacrifice, in-bag fraction) |
-| `scripts/make_exports.py` | Long-format CSV exports from stored results |
-| `scripts/make_figures.py` | Quick-look figures in Python |
-| `scripts/slurm_array.sh` | SLURM job-array template, one task per cell |
-| `analysis/make_figures.R` | Publication figures in R/ggplot2 from the exports |
-| `environment.yml` | Conda environment with pinned versions |
-| `gusto_dataset.xlsx` | The GUSTO-I dataset |
+| `imbstab/config.py` | Single source of truth for factorial, seeds, grids, thresholds, paths |
+| `imbstab/data.py` | GUSTO-I loader and minimum-overlap stratified balanced-block sampling |
+| `imbstab/models.py` | Pipelines, estimators (updated MLP rule), `FocalXGBClassifier`, weight extractor |
+| `imbstab/pathways.py` | Resampler factory (`smotenc`, `adasyn`, `smoteenn`, `smotetomek`) |
+| `imbstab/tuning.py` | 10-fold CV grid search (refit on prior-corrected Brier; no AP/AUPRC) |
+| `imbstab/metrics.py` | AUROC, threshold counts, calibration (O/E, slope, 5-knot RCS ICI), MAPE, CII, SMD |
+| `imbstab/bootstrap.py` | Paired bootstrap engine (`results_v6/{family}/{pathway}/n{size}/s{id}/`) |
+| `imbstab/io.py` | Checkpointed storage and manifest read/write |
+| `scripts/prepare_data.py` | Generates dev-sample caches, `subsample_manifest.csv`, `overlap_summary.csv` |
+| `scripts/run_experiment.py` | Checkpointed CLI runner (supports `--chunk-index`, `--sample-unit-index`, `--cell-index`) |
+| `scripts/slurm_erawan_chunk.sh` | Recommended HPC Erawan CMU batch script (32 CPUs, 64 GB, 168 h, 2–3 chunks) |
+| `scripts/slurm_array.sh` | Optional SLURM job-array template (101 sample units) |
+| `scripts/check_manifests.py` | Post-run gate checking manifests, failures, and runtimes |
+| `scripts/make_exports.py` | Builds `exports/` CSV/parquet files for `make_figures.R` and `make_tables.py` |
+| `scripts/make_tables.py` | Builds Dummy Tables v3 + §10 summaries (CSVs + `tables/manuscript_tables_v3.xlsx`) |
+| `analysis/make_figures.R` | Publication figures in R/ggplot2 (19 Dec 2026 version) |
+| `tests/test_pipeline.py` | Unit tests for subsampling, pairing, zero leakage, metrics, and alignment |
 
-## Environment
+## Running on HPC Erawan CMU
 
-```
+Erawan CMU's `cpu` partition provides 32 CPUs/job, 168 h walltime, and limits concurrent/submitted jobs per user (typically 2 running / 3 submitted).
+
+```bash
+# 1. Create / activate environment (once)
 conda env create -f environment.yml
 conda activate imbstab
+
+# 2. Pre-generate all 101 development samples, manifest, and overlap summary (once)
+python scripts/prepare_data.py
+
+# 3. Smoke test before launching the full run (isolated folder)
+IMBSTAB_RESULTS=smoke_v6 python scripts/prepare_data.py --sizes 500 --n-samples 2
+IMBSTAB_RESULTS=smoke_v6 python scripts/run_experiment.py --sizes 500 --subsample-ids 1 2 --n-bootstrap 5 --bootstrap-jobs 4
+
+# 4. Submit 3 balanced largest-first chunks to Erawan cpu partition
+sbatch scripts/slurm_erawan_chunk.sh 0 3
+sbatch scripts/slurm_erawan_chunk.sh 1 3
+sbatch scripts/slurm_erawan_chunk.sh 2 3
+
+# 5. Monitor / check completion (resubmit the exact same sbatch line if a job hits 7 days)
+squeue -u "$USER"
+python scripts/run_experiment.py --status
+python scripts/check_manifests.py
+
+# 6. Export summaries, build Dummy Tables v3, and generate publication figures
+python scripts/make_exports.py
+python scripts/make_tables.py
+Rscript analysis/make_figures.R all
 ```
-
-The R figure script needs R >= 4.2 with `arrow`, `readr`, `dplyr`, `tidyr`,
-`ggplot2`, `ggh4x` and `purrr`.
-
-## Running the study
-
-All commands run from the repository root. Results are written to
-`./results/` unless `IMBSTAB_RESULTS` points elsewhere; set it consistently
-for every command below.
-
-```
-python scripts/prepare_data.py                          # once, builds dev-sample caches
-python scripts/run_experiment.py --status               # what is done
-python scripts/run_experiment.py --families lr          # one family
-python scripts/run_experiment.py --families rf --sizes 500 1000 2000
-python scripts/run_sensitivity.py                       # after the main cells
-python scripts/check_manifests.py                       # tripwire gate
-python scripts/make_exports.py                          # CSVs -> exports/
-python scripts/make_figures.py                          # PNGs -> figures/
-Rscript analysis/make_figures.R                         # PNGs -> figures_R/
-```
-
-Finished cells are skipped on re-run, so the runner can be interrupted
-freely. The full factorial takes multiple days of compute on a workstation;
-random-forest and MLP grid searches dominate.
-
-### On a SLURM cluster
-
-The cell is the unit of parallelism: 264 independent jobs.
-
-```
-python scripts/prepare_data.py                          # once, before any array
-N=$(python scripts/run_experiment.py --n-cells)
-sbatch --array=0-$((N-1))%12 scripts/slurm_array.sh
-```
-
-Edit the partition, account, environment activation and `IMBSTAB_RESULTS`
-lines in `scripts/slurm_array.sh` for your site. Failed or timed-out tasks
-are resubmitted with the same command; completed cells skip. The template
-pins BLAS and OpenMP to one thread per process so parallelism comes from
-joblib only.
-
-## Outputs per cell
-
-Each cell writes to `results/{family}/{pathway}/n{size}/`:
-
-| File | Contents |
-|---|---|
-| `tuning_cv.parquet` | Full grid: mean, std and rank of AUROC, average precision, raw Brier, prior-corrected Brier and ECE per candidate |
-| `best_params.json` | Winning hyperparameters, frozen for the bootstraps |
-| `bootstrap_metrics.parquet` | 501 rows: developed model (id -1) plus 500 bootstraps, with `apparent_*`, `test_*` and `oob_*` metrics, `in_bag_fraction`, `n_oob`, `pi_resampled` |
-| `probabilities.parquet` | Per-individual `prob_original` plus 500 test probability vectors (raw, uncorrected) |
-| `smd_bootstrap.parquet` | Per-bootstrap standardized mean difference per predictor (data-level pathways only) |
-| `manifest.json` | Status, seeds, runtime, package versions and the tripwire diagnostics |
-
-`scripts/make_exports.py` collates these into `exports/`:
-`discrimination_long.csv`, `estimator_comparison.csv`,
-`stability_individual.csv`, `stability_summary.csv` and `smd_long.csv`.
 
 ## License
 
