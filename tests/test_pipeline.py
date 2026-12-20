@@ -203,6 +203,33 @@ class TestMetricsAndConfig(unittest.TestCase):
         self.assertEqual(est.max_iter, 500)
         self.assertEqual(config.MLP_GRID["alpha"], [1e-4, 1e-3, 1e-2, 1e-1, 1.0])
 
+    def test_offline_pc_shift_matches_metrics_prior_correct(self):
+        from scripts.make_exports_pc import _apply_shift, _compute_shift
+
+        rng = np.random.default_rng(321)
+        p = rng.uniform(0.01, 0.99, 500)
+
+        # Original: zero shift -> identity
+        sh_orig = _compute_shift("original", 0.07, 0.07, 1.0)
+        self.assertEqual(sh_orig, 0.0)
+        np.testing.assert_allclose(_apply_shift(p, sh_orig), p, atol=1e-15)
+
+        # Data-level pathway: matches metrics.prior_correct bit-for-bit
+        sh_smote = _compute_shift("smotenc", 0.50, 0.07, 1.0)
+        np.testing.assert_allclose(
+            _apply_shift(p, sh_smote),
+            metrics.prior_correct(p, 0.50, 0.07),
+            atol=1e-12,
+        )
+
+        # Class weight: matches metrics.prior_correct_by_weight bit-for-bit
+        sh_cw = _compute_shift("class_weight", 0.07, 0.07, 10.0)
+        np.testing.assert_allclose(
+            _apply_shift(p, sh_cw),
+            metrics.prior_correct_by_weight(p, 10.0),
+            atol=1e-12,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -33,8 +33,10 @@ Revised simulation study evaluating four model families (`lr`, `rf`, `mlp`, `xgb
 | `scripts/slurm_array.sh` | Optional SLURM job-array template (101 sample units) |
 | `scripts/check_manifests.py` | Post-run gate checking manifests, failures, and runtimes |
 | `scripts/make_exports.py` | Builds `exports/` CSV/parquet files for `make_figures.R` and `make_tables.py` |
+| `scripts/make_exports_pc.py` | Offline prior-probability correction exports (`sample_level_pc.csv`, `replicate_pc_long.csv`, `stability_individual_pc.parquet`, `pc_shifts.parquet`) |
 | `scripts/make_tables.py` | Builds Dummy Tables v3 + §10 summaries (CSVs + `tables/manuscript_tables_v3.xlsx`) |
-| `analysis/make_figures.R` | Publication figures in R/ggplot2 (19 Dec 2026 version, 45 PNGs) |
+| `scripts/make_tables_pc.py` | Builds Prior-Corrected Supplementary Tables (`tables/prior_corrected/*.csv` + `tables/manuscript_tables_v3_prior_corrected.xlsx`) |
+| `analysis/make_figures.R` | Publication figures in R/ggplot2 (45 main/supp PNGs + 28 prior-corrected `supp_pc_*.png`) |
 | `tests/test_pipeline.py` | Unit tests for subsampling, pairing, zero leakage, metrics, and alignment |
 
 ---
@@ -164,14 +166,19 @@ srun --partition=cpu --cpus-per-task=1 --mem=4G --time=00:10:00 \
     "$(which python)" scripts/run_experiment.py --status
 ```
 
-### Step 6 — Post-Processing: Manifest Check, Exports, Dummy Tables v3 & All 45 R Figures (Compute Node)
+### Step 6 — Post-Processing: Exports, Dummy Tables v3, Prior-Corrected Sensitivity & All 73 R Figures (Compute Node)
 
 Once all 2,424 cells are complete (`find results_v6 -name "manifest.json" | wc -l` == `2424`), submit the post-processing job to a compute node (32 GB RAM):
 
 ```bash
 conda activate imbstab
 mkdir -p logs
+
+# Full post-processing: main (45 PNGs + manuscript_tables_v3.xlsx) AND prior-corrected (28 PNGs + manuscript_tables_v3_prior_corrected.xlsx)
 sbatch scripts/slurm_erawan_post.sh
+
+# Or run ONLY the offline prior-probability correction tables & 28 supplementary figures (zero retraining):
+sbatch scripts/slurm_erawan_post.sh pc_only
 ```
 
 Wait for `imbstab_post` to finish (`squeue -u "$USER"`), then inspect the log and verify all outputs:
@@ -179,15 +186,16 @@ Wait for `imbstab_post` to finish (`squeue -u "$USER"`), then inspect the log an
 ```bash
 tail -n 40 logs/imbstab_post_*.out
 ls -lh exports/
-ls -lh tables/
-ls -lh figures_R/*.png | wc -l          # expected: 45
+ls -lh tables/ tables/prior_corrected/
+ls -lh figures_R/*.png | wc -l          # 45 main + 28 supp_pc = 73 PNGs
+ls -lh figures_R/supp_pc_*.png | wc -l  # 28 prior-corrected PNGs
 ls -lSh figures_R/*.png | tail -n 5     # confirm no tiny/corrupted PNGs
 ```
 
-To regenerate only a single figure target on a compute node (e.g., `discrimination`, `classification`, `calibration`, `stability`, `mape`, `cii`, `smd`, `supp`):
+To regenerate only a single figure target on a compute node (e.g., `discrimination`, `classification`, `calibration`, `stability`, `mape`, `cii`, `smd`, `supp`, `supp_pc`):
 
 ```bash
-sbatch scripts/slurm_erawan_post.sh calibration
+sbatch scripts/slurm_erawan_post.sh supp_pc
 ```
 
 ---

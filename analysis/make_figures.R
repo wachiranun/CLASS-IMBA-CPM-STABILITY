@@ -843,19 +843,465 @@ fig_smd <- function(reference_family = "lr") {
   save_fig(p, "smd_comparisons", FIG_WIDTH, 5.6)
 }
 
+# --- Prior-probability correction supplementary figures (§8.7) --------------
+# Reads exports/sample_level_pc.csv, exports/replicate_pc_long.csv,
+# exports/stability_individual_pc.parquet, and exports/pc_shifts.parquet
+# (built offline by scripts/make_exports_pc.py from results_v6/).
+# Shows Original (no correction, unchanged reference) + 5 corrected pathways
+# (Class weight, SMOTENC, ADASYN, SMOTEENN, SMOTETomek); Focal loss excluded.
+PC_PATHWAYS <- c("original", "class_weight", "smotenc", "adasyn",
+                 "smoteenn", "smotetomek")
+pc_pathways <- function(family) {
+  PC_PATHWAYS[!map_lgl(PC_PATHWAYS, ~ is_na_cell(family, .x))]
+}
+
+apply_logit_shift <- function(p, shift, eps = 1e-6) {
+  if (length(shift) == 0 || is.na(shift) || shift == 0) return(p)
+  p_clip <- pmin(pmax(p, eps), 1 - eps)
+  plogis(qlogis(p_clip) - shift)
+}
+
+load_pc_shifts <- function(family) {
+  f <- file.path(exports_dir, "pc_shifts.parquet")
+  if (!file.exists(f)) {
+    stop(f, " not found: run `python scripts/make_exports_pc.py` first.",
+         call. = FALSE)
+  }
+  d <- open_dataset(f) |>
+    filter(family == !!family) |>
+    collect()
+  setNames(d$shift, paste(d$pathway, d$size, d$subsample_id, d$replicate,
+                          sep = "_"))
+}
+
+load_sample_level_pc <- function() {
+  f <- file.path(exports_dir, "sample_level_pc.csv")
+  if (!file.exists(f)) return(NULL)
+  read_csv(f, show_col_types = FALSE)
+}
+
+load_replicates_pc <- function() {
+  f <- file.path(exports_dir, "replicate_pc_long.csv")
+  d <- read_csv(f, show_col_types = FALSE)
+  need_cols(d, c("family", "pathway", "size", "subsample_id", "replicate"), f)
+  d |>
+    group_by(family, pathway, size, subsample_id) |>
+    filter(min_rank(replicate) <= N_BOOT) |>
+    ungroup()
+}
+
+# Log-scale summary across samples for O/E ratio (geometric mean & 95% CI)
+across_samples_log <- function(x, rho = 0) {
+  x <- x[!is.na(x) & x > 0]
+  s <- length(x)
+  if (s < 2) {
+    return(tibble(mean = if (s == 1) x else NA_real_, sd = NA_real_,
+                  lo = NA_real_, hi = NA_real_, n_samples = s))
+  }
+  lx <- log(x)
+  sd_adj <- sd(lx) / sqrt(1 - rho)
+  se <- sd_adj * sqrt((1 + (s - 1) * rho) / s)
+  half <- qt(.975, s - 1) * se
+  tibble(mean = exp(mean(lx)), sd = sd_adj,
+         lo = exp(mean(lx) - half), hi = exp(mean(lx) + half), n_samples = s)
+}
+
+PC_TREND_SUBTITLE <- paste0(
+  "After prior-probability correction (Original unchanged as reference; ",
+  "Focal loss excluded).\nSymbols: mean over ", N_SAMPLES,
+  " development samples; bars: 95% CI; shaded: full cohort (95% MCI).")
+
+fig_pc_calibration_trends <- function() {
+  sl <- load_sample_level_pc()
+  if (is.null(sl)) {
+    message("supp_pc_calibration_trends: sample_level_pc.csv not found"); return()
+  }
+  overlap <- load_overlap()
+  panel_labels <- c(oe_ratio = "O/E ratio", cal_slope = "Calibration slope",
+                    ici = "ICI")
+  long <- sl |>
+    filter(pathway %in% PC_PATHWAYS) |>
+    select(family, pathway, size, subsample_id, oe_ratio, cal_slope, ici) |>
+    pivot_longer(cols = c(oe_ratio, cal_slope, ici),
+                 names_to = "panel", values_to = "value") |>
+    left_join(overlap, by = "size") |>
+    mutate(rho_bar = coalesce(rho_bar, 0))
+
+  multi_lin <- long |>
+    filter(size != FULL_SIZE, panel != "oe_ratio") |>
+    group_by(family, pathway, size, panel) |>
+    summarise(across_samples(value, first(rho_bar)), .groups = "drop")
+  multi_oe <- long |>
+    filter(size != FULL_SIZE, panel == "oe_ratio") |>
+    group_by(family, pathway, size, panel) |>
+    summarise(across_samples_log(value, first(rho_bar)), .groups = "drop")
+  full <- long |>
+    filter(size == FULL_SIZE) |>
+    group_by(family, pathway, size, panel) |>
+    slice_min(subsample_id, n = 1, with_ties = FALSE) |>
+    ungroup() |>
+    transmute(family, pathway, size, panel, mean = value, sd = NA_real_,
+              lo = NA_real_, hi = NA_real_, n_samples = 1L)
+
+  dodge_x <- function(size, pathway) {
+    size * DODGE^(match(pathway, PATHWAYS) - (length(PATHWAYS) + 1) / 2)
+  }
+  decorate <- function(df) {
+    df |>
+      mutate(x = dodge_x(size, pathway),
+             panel = factor(panel_labels[panel], levels = panel_labels),
+             family_f = factor(FAMILY_LABELS[family], levels = FAMILY_LABELS),
+             pathway = factor(pathway, levels = PATHWAYS))
+  }
+  summary <- decorate(bind_rows(multi_lin, multi_oe, full)) |>
+    mutate(lo = ifelse(panel == "ICI", pmax(lo, 0), lo))
+  dots <- decorate(filter(long, size != FULL_SIZE))
+  ref_lines <- tibble(
+    panel = factor(panel_labels[c("oe_ratio", "cal_slope", "ici")],
+                   levels = panel_labels),
+    yintercept = c(1, 1, 0)
+  )
+  present <- PC_PATHWAYS[PC_PATHWAYS %in% as.character(summary$pathway)]
+  p <- ggplot() +
+    annotate("rect", xmin = FULL_SIZE / 1.35, xmax = FULL_SIZE * 1.35,
+             ymin = -Inf, ymax = Inf, fill = "grey92") +
+    geom_hline(data = ref_lines, aes(yintercept = yintercept),
+               linetype = "dashed", color = "#D76C82", linewidth = .4) +
+    geom_point(data = dots, aes(x, value, color = pathway),
+               alpha = .25, size = .3, shape = 16, show.legend = FALSE) +
+    geom_line(data = summary, aes(x, mean, color = pathway, group = pathway),
+              linewidth = .35, show.legend = FALSE) +
+    geom_linerange(data = summary,
+                   aes(x, ymin = lo, ymax = hi, color = pathway),
+                   linewidth = .4, na.rm = TRUE, show.legend = FALSE) +
+    geom_point(data = summary, aes(x, mean, color = pathway, shape = pathway),
+               size = 1.2, stroke = .5) +
+    facet_grid(panel ~ family_f, scales = "free_y", switch = "y") +
+    scale_x_log10(breaks = SIZES, labels = size_tick(SIZES)) +
+    scale_color_manual(values = PATHWAY_COLORS, labels = PATHWAY_LABELS,
+                       breaks = present, name = NULL) +
+    scale_shape_manual(values = PATHWAY_SHAPES, labels = PATHWAY_LABELS,
+                       breaks = present, name = NULL) +
+    guides(color = guide_legend(nrow = 2, override.aes = list(size = 1.8))) +
+    labs(x = "Development sample size (events per predictor)", y = NULL,
+         title = "Out-of-bag calibration after prior-probability correction",
+         subtitle = PC_TREND_SUBTITLE) +
+    theme_pub +
+    theme(axis.text.x = element_text(angle = 90, vjust = .5, hjust = 1),
+          strip.placement = "outside",
+          strip.background.y = element_blank(),
+          strip.text.y.left = element_text(size = 9))
+  save_fig(p, "supp_pc_calibration_trends", FIG_WIDTH, 1.8 * 3 + 1.9)
+}
+
+fig_pc_classification <- function() {
+  f <- file.path(exports_dir, "replicate_pc_long.csv")
+  if (!file.exists(f)) {
+    message("supp_pc_classification: replicate_pc_long.csv not found"); return()
+  }
+  values <- classification_values(load_replicates_pc()) |>
+    filter(pathway %in% PC_PATHWAYS) |>
+    mutate(value = 100 * value, mcse = 100 * mcse)
+  panel_labels <- c(sens = "Sensitivity (%)", spec = "Specificity (%)",
+                    ppv = "PPV (%)", npv = "NPV (%)")
+  for (thr in THRESHOLDS) {
+    p <- plot_trend(
+      filter(values, threshold == thr), panel_labels,
+      title = sprintf(
+        "Out-of-bag classification after prior-probability correction (threshold %.2f)",
+        thr),
+      subtitle = paste0(
+        "Landmark development sample sizes; Original unchanged as reference; ",
+        "Focal loss excluded.\nSymbols: mean over ", N_SAMPLES,
+        " development samples; bars: 95% CI; shaded: full cohort (95% MCI)."),
+      bounds = c(0, 100)) +
+      scale_x_log10(breaks = LANDMARK_SIZES, labels = size_tick(LANDMARK_SIZES))
+    save_fig(p, paste0("supp_pc_classification_trends_t", thr_tag(thr)),
+             FIG_WIDTH, 1.6 * length(panel_labels) + 1.9)
+  }
+}
+
+calibration_pc_labels <- function(family, pathways, overlap) {
+  sl <- load_sample_level_pc()
+  wanted <- c("oe_ratio", "cal_slope", "ici")
+  if (is.null(sl) || !all(wanted %in% names(sl))) return(NULL)
+  sl |>
+    filter(family == !!family, pathway %in% pathways,
+           size %in% LANDMARK_SIZES) |>
+    left_join(overlap, by = "size") |>
+    mutate(rho_bar = coalesce(rho_bar, 0)) |>
+    group_by(pathway, size) |>
+    summarise(
+      oe = exp(mean(log(oe_ratio))),
+      oe_sd = across_samples(oe_ratio, first(rho_bar))$sd,
+      slope = mean(cal_slope),
+      slope_sd = across_samples(cal_slope, first(rho_bar))$sd,
+      ici_m = mean(ici),
+      ici_sd = across_samples(ici, first(rho_bar))$sd,
+      .groups = "drop") |>
+    mutate(label = paste0("O/E ", mean_sd_text(oe, oe_sd, 2),
+                          "\nSlope ", mean_sd_text(slope, slope_sd, 2),
+                          "\nICI ", mean_sd_text(ici_m, ici_sd, 3))) |>
+    add_facet_cols(pathways)
+}
+
+fig_pc_calibration <- function(family, boots_per_sample = 10) {
+  set.seed(1234)
+  pathways <- pc_pathways(family)
+  cells <- grid_cells(family, pathways)
+  status <- missing_prob_cells(family, cells)
+  missing <- report_missing(status, family, "supp_pc_calibration")
+  shifts <- load_pc_shifts(family)
+  curves <- pmap_dfr(cells, function(pathway, size) {
+    map_dfr(available_ids(family, pathway, size), function(id) {
+      probs <- read_parquet(prob_file(family, pathway, size, id))
+      y <- load_outcome(size, id)
+      cols <- boot_columns(names(probs))
+      if (size != FULL_SIZE) {
+        cols <- sample(cols, min(boots_per_sample, length(cols)))
+      }
+      boots <- map_dfr(cols, function(col) {
+        rep_id <- as.integer(sub("prob_", "", col))
+        sh <- unname(shifts[paste(pathway, size, id, rep_id, sep = "_")])
+        p_pc <- apply_logit_shift(probs[[col]], sh)
+        calibration_bins(p_pc, y) |> mutate(curve = col)
+      })
+      sh0 <- unname(shifts[paste(pathway, size, id, 0L, sep = "_")])
+      p0_pc <- apply_logit_shift(probs$prob_original, sh0)
+      orig <- calibration_bins(p0_pc, y) |> mutate(curve = "original")
+      bind_rows(boots, orig) |>
+        mutate(pathway = pathway, size = size, curve_id = paste(id, curve))
+    })
+  })
+  if (nrow(curves) == 0) {
+    message("supp_pc_calibration (", family, "): no completed cells"); return()
+  }
+  curves <- add_facet_cols(curves, pathways) |>
+    mutate(lw = ifelse(size == FULL_SIZE, .8, .4))
+  labels <- calibration_pc_labels(family, pathways, load_overlap())
+  p <- ggplot() +
+    geom_line(data = filter(curves, curve != "original"),
+              aes(prob_pred, prob_true, group = curve_id, color = pathway),
+              alpha = .15, linewidth = .25) +
+    geom_line(data = filter(curves, curve == "original"),
+              aes(prob_pred, prob_true, group = curve_id, color = pathway,
+                  linewidth = lw), alpha = .85) +
+    geom_abline(linetype = "dashed", color = "#D76C82", linewidth = .5) +
+    missing_label(missing, pathways) +
+    scale_color_manual(values = PATHWAY_COLORS, guide = "none") +
+    scale_linewidth_identity() +
+    unit_scales() +
+    facet_pathway_size() +
+    coord_equal(xlim = c(0, 1), ylim = c(0, 1)) +
+    labs(x = "Prior-corrected predicted probability", y = "Actual probability",
+         title = paste0("Calibration stability after prior-probability correction - ",
+                        FAMILY_LABELS[family]),
+         subtitle = paste0(
+           "Original unchanged as reference; Focal loss excluded. Bold: ",
+           "developed models; light: bootstrap models.\nNumbers: prior-corrected ",
+           "out-of-bag O/E ratio, calibration slope and ICI, mean (between-sample SD).")) +
+    theme_pub
+  if (!is.null(labels)) {
+    p <- p + geom_text(data = labels, aes(x = .03, y = .97, label = label),
+                       hjust = 0, vjust = 1, size = ANNOT_SIZE,
+                       lineheight = .95, inherit.aes = FALSE)
+  }
+  save_fig(p, paste0("supp_pc_calibration_", family), FIG_WIDTH,
+           grid_height(pathways))
+}
+
+fig_pc_stability <- function(family, per_sample = 25, band_per_sample = 250) {
+  set.seed(1234)
+  pathways <- pc_pathways(family)
+  cells <- grid_cells(family, pathways)
+  status <- missing_prob_cells(family, cells)
+  missing <- report_missing(status, family, "supp_pc_stability")
+  shifts <- load_pc_shifts(family)
+  parts <- pmap(cells, function(pathway, size) {
+    ids <- available_ids(family, pathway, size)
+    if (length(ids) == 0) return(NULL)
+    k <- if (size == FULL_SIZE) N_SAMPLES else 1
+    per_id <- map(ids, function(id) {
+      probs <- read_parquet(prob_file(family, pathway, size, id))
+      cols <- boot_columns(names(probs))
+      rows <- sample(nrow(probs), min(nrow(probs), band_per_sample * k))
+      sh0 <- unname(shifts[paste(pathway, size, id, 0L, sep = "_")])
+      p0 <- apply_logit_shift(probs$prob_original[rows], sh0)
+      mat <- as.matrix(probs[rows, cols])
+      for (j in seq_along(cols)) {
+        rep_id <- as.integer(sub("prob_", "", cols[j]))
+        sh <- unname(shifts[paste(pathway, size, id, rep_id, sep = "_")])
+        mat[, j] <- apply_logit_shift(mat[, j], sh)
+      }
+      q <- apply(mat, 1, quantile, probs = c(.025, .975), names = FALSE)
+      keep <- seq_len(min(length(rows), per_sample * k))
+      list(
+        limits = tibble(prob_original = p0, lower = q[1, ], upper = q[2, ]),
+        scatter = tibble(prob_original = rep(p0[keep], times = length(cols)),
+                         prob_boot = as.vector(mat[keep, , drop = FALSE])))
+    })
+    list(
+      scatter = map_dfr(per_id, "scatter") |>
+        mutate(pathway = pathway, size = size),
+      band = smooth_limits(map_dfr(per_id, "limits")) |>
+        mutate(pathway = pathway, size = size))
+  })
+  scatter <- map_dfr(parts, "scatter")
+  bands <- map_dfr(parts, "band")
+  if (nrow(scatter) == 0) {
+    message("supp_pc_stability (", family, "): no completed cells"); return()
+  }
+  scatter <- add_facet_cols(scatter, pathways)
+  bands <- add_facet_cols(bands, pathways)
+  p <- ggplot() +
+    geom_point(data = scatter, aes(prob_original, prob_boot, color = pathway),
+               alpha = .04, size = .3, shape = 16) +
+    geom_line(data = bands, aes(prob_original, lower), linetype = "dashed",
+              linewidth = .35, na.rm = TRUE) +
+    geom_line(data = bands, aes(prob_original, upper), linetype = "dashed",
+              linewidth = .35, na.rm = TRUE) +
+    geom_abline(linewidth = .3, color = "grey30") +
+    missing_label(missing, pathways) +
+    scale_color_manual(values = PATHWAY_COLORS, guide = "none") +
+    unit_scales() +
+    facet_pathway_size() +
+    coord_equal(xlim = c(0, 1), ylim = c(0, 1)) +
+    labs(x = "Prior-corrected risk from developed model",
+         y = "Prior-corrected risk from bootstrap models",
+         title = paste0("Prediction stability after prior-probability correction - ",
+                        FAMILY_LABELS[family]),
+         subtitle = paste0(
+           "Original unchanged as reference; Focal loss excluded. Points: ",
+           per_sample * N_SAMPLES, " individuals per panel with their ", N_BOOT,
+           " bootstrap predictions.\nDashed: smoothed 2.5th and 97.5th ",
+           "percentiles of an individual's prior-corrected bootstrap predictions.")) +
+    theme_pub
+  save_fig(p, paste0("supp_pc_stability_", family), FIG_WIDTH,
+           grid_height(pathways))
+}
+
+individual_pc_cache <- new.env()
+load_individual_pc <- function(family) {
+  if (!is.null(individual_pc_cache[[family]])) return(individual_pc_cache[[family]])
+  f_parquet <- file.path(exports_dir, "stability_individual_pc.parquet")
+  if (!file.exists(f_parquet)) {
+    stop(f_parquet, " not found: run `python scripts/make_exports_pc.py` first.",
+         call. = FALSE)
+  }
+  data <- open_dataset(f_parquet) |>
+    filter(family == !!family, size %in% LANDMARK_SIZES) |>
+    collect()
+  need_cols(data, c("pathway", "size", "subsample_id", "prob_original"),
+            f_parquet)
+  individual_pc_cache[[family]] <- data
+  data
+}
+
+fig_pc_mape <- function(family) {
+  set.seed(1234)
+  pathways <- pc_pathways(family)
+  data <- load_individual_pc(family) |> filter(pathway %in% pathways)
+  if (nrow(data) == 0) {
+    message("supp_pc_mape (", family, "): no data"); return()
+  }
+  need_cols(data, "mape", "stability_individual_pc.parquet")
+  missing <- missing_individual_cells(family, pathways, data)
+  report_missing_individual(missing, family, "supp_pc_mape")
+  labels <- individual_summary(data, "mape", load_overlap()) |>
+    mutate(label = paste0("mean ", mean_sd_text(mean, sd, 4))) |>
+    add_facet_cols(pathways)
+  shown <- add_facet_cols(thin_individuals(data), pathways)
+  p <- ggplot(shown, aes(prob_original, mape, color = pathway)) +
+    geom_point(alpha = .2, size = .3, shape = 16) +
+    geom_text(data = labels, aes(x = .03, y = .485, label = label),
+              hjust = 0, vjust = 1, size = ANNOT_SIZE, inherit.aes = FALSE) +
+    missing_label(missing, pathways, y = .25) +
+    scale_color_manual(values = PATHWAY_COLORS, guide = "none") +
+    scale_x_continuous(breaks = c(0, .5, 1), labels = c("0", "0.5", "1")) +
+    facet_pathway_size() +
+    coord_cartesian(xlim = c(0, 1), ylim = c(0, .5)) +
+    labs(x = "Prior-corrected risk from developed model",
+         y = "Mean absolute prediction error (MAPE)",
+         title = paste0("MAPE after prior-probability correction - ",
+                        FAMILY_LABELS[family]),
+         subtitle = paste0(
+           "Original unchanged as reference; Focal loss excluded. Points: ",
+           POINTS_PER_PANEL, " individuals per panel.\nNumbers: mean MAPE of a ",
+           "development sample, mean (between-sample SD).")) +
+    theme_pub
+  save_fig(p, paste0("supp_pc_mape_", family), FIG_WIDTH, grid_height(pathways))
+}
+
+fig_pc_cii <- function(family, threshold = MAIN_THRESHOLD) {
+  set.seed(1234)
+  pathways <- pc_pathways(family)
+  cii_col <- paste0("cii_", thr_tag(threshold))
+  data <- load_individual_pc(family) |> filter(pathway %in% pathways)
+  if (nrow(data) == 0) {
+    message("supp_pc_cii (", family, "): no data"); return()
+  }
+  need_cols(data, cii_col, "stability_individual_pc.parquet")
+  data <- data |>
+    mutate(cii = .data[[cii_col]],
+           high = as.numeric(prob_original >= threshold))
+  missing <- missing_individual_cells(family, pathways, data)
+  report_missing_individual(missing, family, "supp_pc_cii")
+  overlap <- load_overlap()
+  labels <- individual_summary(data, "cii", overlap) |>
+    inner_join(individual_summary(data, "high", overlap) |>
+                 select(pathway, size, high = mean),
+               by = c("pathway", "size")) |>
+    mutate(label = paste0("CII ", mean_sd_text(mean, sd, 3),
+                          sprintf("\nat or above %.2f: %.0f%%", threshold,
+                                  100 * high))) |>
+    add_facet_cols(pathways)
+  shown <- add_facet_cols(thin_individuals(data), pathways)
+  p <- ggplot(shown, aes(prob_original, cii, color = pathway)) +
+    geom_point(alpha = .25, size = .3, shape = 16) +
+    geom_vline(xintercept = threshold, color = "#C2185B",
+               linetype = "dotted", linewidth = .4) +
+    geom_text(data = labels, aes(x = .97, y = .97, label = label),
+              hjust = 1, vjust = 1, size = ANNOT_SIZE, lineheight = .95,
+              inherit.aes = FALSE) +
+    missing_label(missing, pathways) +
+    scale_color_manual(values = PATHWAY_COLORS, guide = "none") +
+    unit_scales() +
+    facet_pathway_size() +
+    coord_equal(xlim = c(0, 1), ylim = c(0, 1)) +
+    labs(x = "Prior-corrected risk from developed model",
+         y = "Classification instability index (CII)",
+         title = sprintf(
+           "Classification instability after prior correction (threshold %.2f) - %s",
+           threshold, FAMILY_LABELS[family]),
+         subtitle = paste0(
+           "Original unchanged as reference; Focal loss excluded; dotted line: ",
+           "threshold.\nNumbers: mean CII of a development sample, mean ",
+           "(between-sample SD), and % at or above threshold.")) +
+    theme_pub
+  name <- if (threshold == MAIN_THRESHOLD) {
+    paste0("supp_pc_cii_", family)
+  } else {
+    paste0("supp_pc_cii_t", thr_tag(threshold), "_", family)
+  }
+  save_fig(p, name, FIG_WIDTH, grid_height(pathways))
+}
+
 # --- Dispatch ---------------------------------------------------------------
-if (which_fig %in% c("all", "discrimination")) fig_discrimination()
-if (which_fig %in% c("all", "supp", "classification")) fig_classification()
+run_main_all <- which_fig %in% c("all", "all_with_pc")
+run_pc_all <- which_fig %in% c("supp_pc", "all_with_pc")
+
+if (run_main_all || which_fig == "discrimination") fig_discrimination()
+if (run_main_all || which_fig %in% c("supp", "classification")) fig_classification()
 GRID_FIGURES <- list(calibration = fig_calibration, stability = fig_stability,
                      mape = fig_mape, cii = fig_cii)
 for (fam in FAMILIES) {
   for (kind in names(GRID_FIGURES)) {
-    if (which_fig %in% c("all", kind)) GRID_FIGURES[[kind]](fam, "main")
-    if (which_fig %in% c("all", "supp", paste0("supp_", kind))) {
+    if (run_main_all || which_fig == kind) GRID_FIGURES[[kind]](fam, "main")
+    if (run_main_all || which_fig %in% c("supp", paste0("supp_", kind))) {
       GRID_FIGURES[[kind]](fam, "supp")
     }
   }
-  if (which_fig %in% c("all", "supp", "supp_cii_thresholds")) {
+  if (run_main_all || which_fig %in% c("supp", "supp_cii_thresholds")) {
     for (thr in setdiff(THRESHOLDS, MAIN_THRESHOLD)) {
       fig_cii(fam, "main", threshold = thr)
     }
@@ -866,5 +1312,28 @@ for (fam in FAMILIES) {
     invisible(gc())
   }
 }
-if (which_fig %in% c("all", "smd")) fig_smd()
+if (run_main_all || which_fig == "smd") fig_smd()
+
+# Prior-probability correction supplementary figures (28 PNGs)
+if (run_pc_all || which_fig == "supp_pc_calibration_trends") {
+  fig_pc_calibration_trends()
+}
+if (run_pc_all || which_fig == "supp_pc_classification") {
+  fig_pc_classification()
+}
+for (fam in FAMILIES) {
+  if (run_pc_all || which_fig == "supp_pc_calibration") fig_pc_calibration(fam)
+  if (run_pc_all || which_fig == "supp_pc_stability") fig_pc_stability(fam)
+  if (run_pc_all || which_fig == "supp_pc_mape") fig_pc_mape(fam)
+  if (run_pc_all || which_fig == "supp_pc_cii") fig_pc_cii(fam, MAIN_THRESHOLD)
+  if (run_pc_all || which_fig == "supp_pc_cii_thresholds") {
+    for (thr in setdiff(THRESHOLDS, MAIN_THRESHOLD)) {
+      fig_pc_cii(fam, threshold = thr)
+    }
+  }
+  if (exists(fam, envir = individual_pc_cache, inherits = FALSE)) {
+    rm(list = fam, envir = individual_pc_cache)
+    invisible(gc())
+  }
+}
 message("Done - figures in ", out_dir, "/")
