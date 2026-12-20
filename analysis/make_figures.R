@@ -305,9 +305,9 @@ plot_trend <- function(values, panel_labels, title, subtitle,
                size = 1.2, stroke = .5) +
     facet_grid(panel ~ family_f, scales = "free_y", switch = "y") +
     scale_x_log10(breaks = SIZES, labels = size_tick(SIZES)) +
-    scale_color_manual(values = PATHWAY_COLORS, labels = PATHWAY_LABELS,
+    scale_color_manual(values = PATHWAY_COLORS, labels = PATHWAY_LABELS[present],
                        breaks = present, name = NULL) +
-    scale_shape_manual(values = PATHWAY_SHAPES, labels = PATHWAY_LABELS,
+    scale_shape_manual(values = PATHWAY_SHAPES, labels = PATHWAY_LABELS[present],
                        breaks = present, name = NULL) +
     guides(color = guide_legend(nrow = 2, override.aes = list(size = 1.8))) +
     labs(x = "Development sample size (events per predictor)", y = NULL,
@@ -978,9 +978,9 @@ fig_pc_calibration_trends <- function() {
                size = 1.2, stroke = .5) +
     facet_grid(panel ~ family_f, scales = "free_y", switch = "y") +
     scale_x_log10(breaks = SIZES, labels = size_tick(SIZES)) +
-    scale_color_manual(values = PATHWAY_COLORS, labels = PATHWAY_LABELS,
+    scale_color_manual(values = PATHWAY_COLORS, labels = PATHWAY_LABELS[present],
                        breaks = present, name = NULL) +
-    scale_shape_manual(values = PATHWAY_SHAPES, labels = PATHWAY_LABELS,
+    scale_shape_manual(values = PATHWAY_SHAPES, labels = PATHWAY_LABELS[present],
                        breaks = present, name = NULL) +
     guides(color = guide_legend(nrow = 2, override.aes = list(size = 1.8))) +
     labs(x = "Development sample size (events per predictor)", y = NULL,

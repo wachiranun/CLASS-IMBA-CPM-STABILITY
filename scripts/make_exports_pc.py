@@ -267,7 +267,7 @@ def main() -> int:
         f"Computing offline prior-probability correction exports for "
         f"{len(cells)} cells (n_jobs={args.n_jobs})..."
     )
-    results = Parallel(n_jobs=args.n_jobs, verbose=0)(
+    results = Parallel(n_jobs=args.n_jobs, prefer="threads", verbose=0)(
         delayed(_process_cell)(fam, pw, sz, sid) for fam, pw, sz, sid in cells
     )
 
