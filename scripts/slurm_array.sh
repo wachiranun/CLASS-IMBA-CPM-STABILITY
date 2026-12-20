@@ -23,25 +23,30 @@
 set -euo pipefail
 mkdir -p logs
 
-if command -v module >/dev/null 2>&1; then
-    module load anaconda3 >/dev/null 2>&1 || true
+# Resolve Python inside the imbstab environment without relying on conda init
+# (and without letting module load anaconda3 shadow Python 3.13 with base 3.9).
+PYTHON_BIN=""
+if [ -n "${IMBSTAB_PYTHON:-}" ] && [ -x "${IMBSTAB_PYTHON}" ]; then
+    PYTHON_BIN="${IMBSTAB_PYTHON}"
+elif [ -n "${CONDA_PREFIX:-}" ] && [[ "${CONDA_PREFIX}" == *imbstab* ]] && [[ "${CONDA_PREFIX}" != *imbstab_r* ]] && [ -x "${CONDA_PREFIX}/bin/python" ]; then
+    PYTHON_BIN="${CONDA_PREFIX}/bin/python"
+else
+    for cand in \
+        "$HOME/.conda/envs/imbstab/bin/python" \
+        "$HOME/miniconda3/envs/imbstab/bin/python" \
+        "$HOME/anaconda3/envs/imbstab/bin/python" \
+        "$HOME/miniforge3/envs/imbstab/bin/python"; do
+        if [ -x "$cand" ]; then
+            PYTHON_BIN="$cand"
+            break
+        fi
+    done
 fi
-if command -v conda >/dev/null 2>&1; then
-    # shellcheck disable=SC1091
-    source "$(conda info --base)/etc/profile.d/conda.sh"
-elif [ -f "$HOME/miniconda3/etc/profile.d/conda.sh" ]; then
-    # shellcheck disable=SC1091
-    source "$HOME/miniconda3/etc/profile.d/conda.sh"
-elif [ -f "$HOME/anaconda3/etc/profile.d/conda.sh" ]; then
-    # shellcheck disable=SC1091
-    source "$HOME/anaconda3/etc/profile.d/conda.sh"
-elif [ -f "$HOME/miniforge3/etc/profile.d/conda.sh" ]; then
-    # shellcheck disable=SC1091
-    source "$HOME/miniforge3/etc/profile.d/conda.sh"
+if [ -z "${PYTHON_BIN}" ]; then
+    echo "ERROR: Could not locate imbstab Python. Run 'conda activate imbstab' before sbatch or set IMBSTAB_PYTHON." >&2
+    exit 1
 fi
-set +u
-conda activate imbstab
-set -u
+export PATH="$(dirname "${PYTHON_BIN}"):${PATH}"
 
 export OMP_NUM_THREADS=1
 export MKL_NUM_THREADS=1
@@ -49,7 +54,7 @@ export OPENBLAS_NUM_THREADS=1
 export NUMEXPR_NUM_THREADS=1
 export IMBSTAB_RESULTS="${IMBSTAB_RESULTS:-$PWD/results_v6}"
 
-python scripts/run_experiment.py \
+"${PYTHON_BIN}" -u scripts/run_experiment.py \
     --sample-unit-index "${SLURM_ARRAY_TASK_ID}" \
     --bootstrap-jobs "${SLURM_CPUS_PER_TASK}" \
     --tune-jobs "${SLURM_CPUS_PER_TASK}" \

@@ -28,45 +28,179 @@ Revised simulation study evaluating four model families (`lr`, `rf`, `mlp`, `xgb
 | `imbstab/io.py` | Checkpointed storage and manifest read/write |
 | `scripts/prepare_data.py` | Generates dev-sample caches, `subsample_manifest.csv`, `overlap_summary.csv` |
 | `scripts/run_experiment.py` | Checkpointed CLI runner (supports `--chunk-index`, `--sample-unit-index`, `--cell-index`) |
-| `scripts/slurm_erawan_chunk.sh` | Recommended HPC Erawan CMU batch script (32 CPUs, 64 GB, 168 h, 2–3 chunks) |
+| `scripts/slurm_erawan_chunk.sh` | HPC Erawan CMU compute job: runs one balanced chunk (32 CPUs, 64 GB, 168 h) |
+| `scripts/slurm_erawan_post.sh` | HPC Erawan CMU compute job: runs manifests check, exports, Dummy Tables v3, and R figures (4 CPUs, 32 GB, 2 h) |
 | `scripts/slurm_array.sh` | Optional SLURM job-array template (101 sample units) |
 | `scripts/check_manifests.py` | Post-run gate checking manifests, failures, and runtimes |
 | `scripts/make_exports.py` | Builds `exports/` CSV/parquet files for `make_figures.R` and `make_tables.py` |
 | `scripts/make_tables.py` | Builds Dummy Tables v3 + §10 summaries (CSVs + `tables/manuscript_tables_v3.xlsx`) |
-| `analysis/make_figures.R` | Publication figures in R/ggplot2 (19 Dec 2026 version) |
+| `analysis/make_figures.R` | Publication figures in R/ggplot2 (19 Dec 2026 version, 45 PNGs) |
 | `tests/test_pipeline.py` | Unit tests for subsampling, pairing, zero leakage, metrics, and alignment |
 
-## Running on HPC Erawan CMU
+---
 
-Erawan CMU's `cpu` partition provides 32 CPUs/job, 168 h walltime, and limits concurrent/submitted jobs per user (typically 2 running / 3 submitted).
+## HPC Erawan CMU Runbook (Compute Nodes Only)
+
+> **Policy:** Never run Python/R computation, data preparation, exports, or figure generation directly on the Erawan login node (the login node enforces strict CPU/RAM caps and will `SIGKILL` heavy jobs). Use the login node **only** for `git`, `mkdir`, `sbatch`, `squeue`, `sacct`, and reading logs. Every computation step below runs on the `cpu` partition (`srun` or `sbatch`).
+>
+> **Erawan `cpu` partition limits:** 32 CPUs/job, 168 h (7 days) walltime, up to 2 running / 3 submitted jobs per user.
+
+### Step 0 — Clone / Update Repository & Prepare Scripts (Login Node)
 
 ```bash
-# 1. Create / activate environment (once)
-conda env create -f environment.yml
+git clone https://github.com/wachiranun/CLASS-IMBA-CPM-STABILITY.git
+cd CLASS-IMBA-CPM-STABILITY
+
+# Or, if already cloned:
+# git pull origin main
+
+# Strip Windows CRLF line endings, set executable permissions, and create logs/ BEFORE any sbatch
+sed -i 's/\r$//' scripts/*.sh
+chmod +x scripts/*.sh
+mkdir -p logs
+```
+
+### Step 1 — Create Conda Environments on a Compute Node (Once)
+
+Use two separate conda environments (`imbstab` for Python 3.13 simulation & tables; `imbstab_r` for R + `arrow` figures) so R and Python binaries never conflict:
+
+```bash
+# Python 3.13 environment for simulation, exports, and Dummy Tables v3
+srun --partition=cpu --cpus-per-task=4 --mem=16G --time=01:00:00 \
+    conda env create -f environment.yml
+
+# R environment (pre-built conda-forge binaries; avoids compiling Arrow C++ from source)
+srun --partition=cpu --cpus-per-task=4 --mem=16G --time=01:00:00 \
+    conda create -n imbstab_r -c conda-forge \
+    r-base r-arrow r-readr r-dplyr r-tidyr r-ggplot2 r-purrr -y
+```
+
+Verify both environment paths:
+
+```bash
+conda activate imbstab
+which python && python --version        # should show .../envs/imbstab/bin/python and Python 3.13.x
+ls -l "$HOME/.conda/envs/imbstab_r/bin/Rscript" 2>/dev/null || conda env list
+```
+
+### Step 2 — Run Unit Tests & Pre-Generate All 101 Development Samples (Compute Node)
+
+Run once **before** launching the simulation chunks so all jobs read the exact same cached `.parquet` samples (`MASTER_SEED = 20261217`):
+
+```bash
 conda activate imbstab
 
-# 2. Pre-generate all 101 development samples, manifest, and overlap summary (once)
-python scripts/prepare_data.py
+# Run unit tests on a compute node
+srun --partition=cpu --cpus-per-task=4 --mem=16G --time=00:20:00 \
+    "$(which python)" -m unittest discover -s tests -v
 
-# 3. Smoke test before launching the full run (isolated folder)
-IMBSTAB_RESULTS=smoke_v6 python scripts/prepare_data.py --sizes 500 --n-samples 2
-IMBSTAB_RESULTS=smoke_v6 python scripts/run_experiment.py --sizes 500 --subsample-ids 1 2 --n-bootstrap 5 --bootstrap-jobs 4
+# Pre-generate all 101 development samples, subsample_manifest.csv, and overlap_summary.csv
+srun --partition=cpu --cpus-per-task=4 --mem=16G --time=00:20:00 \
+    "$(which python)" -u scripts/prepare_data.py
+```
 
-# 4. Submit 3 balanced largest-first chunks to Erawan cpu partition
+### Step 3 — Optional End-to-End Smoke Test (Compute Node)
+
+Verify the entire pipeline (data prep -> tuning/bootstrap -> exports -> tables -> 45 R figures) in an isolated folder without touching `results_v6/`:
+
+```bash
+conda activate imbstab
+srun --partition=cpu --cpus-per-task=8 --mem=32G --time=01:00:00 \
+    bash -c '
+      set -euo pipefail
+      export IMBSTAB_RESULTS=smoke_v6_results
+      export IMBSTAB_EXPORTS=smoke_v6_exports
+      export IMBSTAB_TABLES=smoke_v6_tables
+      export IMBSTAB_FIGURES=smoke_v6_figures
+      export IMBSTAB_N_SAMPLES=2
+      export IMBSTAB_N_BOOT=5
+      PY="'"$(which python)"'"
+      RS="$HOME/.conda/envs/imbstab_r/bin/Rscript"
+
+      "$PY" -u scripts/prepare_data.py --sizes 500 --n-samples 2
+      "$PY" -u scripts/run_experiment.py --families lr --sizes 500 --subsample-ids 1 2 --n-bootstrap 5 --bootstrap-jobs 8 --tune-jobs 8
+      "$PY" -u scripts/check_manifests.py || true
+      "$PY" -u scripts/make_exports.py
+      "$PY" -u scripts/make_tables.py
+      PATH="$(dirname "$RS"):$PATH" "$RS" analysis/make_figures.R all
+      rm -rf smoke_v6_results smoke_v6_exports smoke_v6_tables smoke_v6_figures
+      echo "Smoke test passed and cleaned up."
+    '
+```
+
+### Step 4 — Submit the Full Study (2,424 Cells in 3 Balanced Chunks)
+
+Always ensure `imbstab` is active and `logs/` exists before calling `sbatch`. Each chunk uses 32 CPUs, 64 GB RAM, 7-day walltime, and writes checkpoints to `results_v6/`:
+
+```bash
+conda activate imbstab
+mkdir -p logs
+
 sbatch scripts/slurm_erawan_chunk.sh 0 3
 sbatch scripts/slurm_erawan_chunk.sh 1 3
 sbatch scripts/slurm_erawan_chunk.sh 2 3
-
-# 5. Monitor / check completion (resubmit the exact same sbatch line if a job hits 7 days)
-squeue -u "$USER"
-python scripts/run_experiment.py --status
-python scripts/check_manifests.py
-
-# 6. Export summaries, build Dummy Tables v3, and generate publication figures
-python scripts/make_exports.py
-python scripts/make_tables.py
-Rscript analysis/make_figures.R all
 ```
+
+> **Resuming after walltime/preemption:** Completed cells write `manifest.json` last and are skipped automatically. If any chunk reaches the 7-day limit, resubmit the exact same `sbatch scripts/slurm_erawan_chunk.sh <K> 3` command.
+
+### Step 5 — Monitor Progress (Safe Lightweight Commands on Login Node)
+
+```bash
+# Active / pending jobs
+squeue -u "$USER" -o "%.10i %.12j %.6t %.10M %.10l %.4C %.8m %.20R"
+
+# Completed / failed job history (ExitCode, Elapsed, MaxRSS)
+sacct -u "$USER" --starttime=today -o JobID,JobName,Partition,State,ExitCode,Elapsed,MaxRSS
+
+# Live logs (verify the first lines show Python 3.13 inside envs/imbstab)
+ls -lt logs/
+tail -n 30 logs/imbstab_v6_*.out
+
+# Fast count of completed cells (target: 2424)
+find results_v6 -name "manifest.json" | wc -l
+
+# Detailed status report (run on a compute node)
+srun --partition=cpu --cpus-per-task=1 --mem=4G --time=00:10:00 \
+    "$(which python)" scripts/run_experiment.py --status
+```
+
+### Step 6 — Post-Processing: Manifest Check, Exports, Dummy Tables v3 & All 45 R Figures (Compute Node)
+
+Once all 2,424 cells are complete (`find results_v6 -name "manifest.json" | wc -l` == `2424`), submit the post-processing job to a compute node (32 GB RAM):
+
+```bash
+conda activate imbstab
+mkdir -p logs
+sbatch scripts/slurm_erawan_post.sh
+```
+
+Wait for `imbstab_post` to finish (`squeue -u "$USER"`), then inspect the log and verify all outputs:
+
+```bash
+tail -n 40 logs/imbstab_post_*.out
+ls -lh exports/
+ls -lh tables/
+ls -lh figures_R/*.png | wc -l          # expected: 45
+ls -lSh figures_R/*.png | tail -n 5     # confirm no tiny/corrupted PNGs
+```
+
+To regenerate only a single figure target on a compute node (e.g., `discrimination`, `classification`, `calibration`, `stability`, `mape`, `cii`, `smd`, `supp`):
+
+```bash
+sbatch scripts/slurm_erawan_post.sh calibration
+```
+
+---
+
+## Troubleshooting on HPC Erawan CMU
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| Job fails in 1 s (`ExitCode 1:0`, `MaxRSS 0`) and no log file appears | `logs/` directory did not exist before `sbatch` | Run `mkdir -p logs` before submitting `sbatch` |
+| `CondaError: Run 'conda init' before 'conda activate'` or `TypeError: unsupported operand type(s) for \|: 'type' and 'NoneType'` | Non-interactive SLURM shell ran system `base` Python 3.9 instead of `imbstab` Python 3.13 | Always run `conda activate imbstab` before `sbatch` (or set `export IMBSTAB_PYTHON=/path/to/envs/imbstab/bin/python`). The updated `slurm_erawan_*.sh` scripts invoke `imbstab/bin/python` directly and never load `base` Python 3.9 |
+| `Rscript analysis/make_figures.R` stops silently mid-run leaving a ~5 KB broken `.png` | Login-node OOM killer terminated `R` | Delete the truncated PNG and run `sbatch scripts/slurm_erawan_post.sh` (runs on a 32 GB compute node; `make_figures.R` now also clears `individual_cache` after each model family) |
+| `Error in library(arrow): there is no package called 'arrow'` | System R lacks `arrow` | Create the `imbstab_r` conda env in Step 1 (`conda-forge` binaries) and run via `slurm_erawan_post.sh` |
+| `bad interpreter` or `\r` errors in `.sh` scripts | Windows CRLF line endings pushed to Linux | Run `sed -i 's/\r$//' scripts/*.sh && chmod +x scripts/*.sh` |
 
 ## License
 

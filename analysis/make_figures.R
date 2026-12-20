@@ -860,6 +860,11 @@ for (fam in FAMILIES) {
       fig_cii(fam, "main", threshold = thr)
     }
   }
+  # Release per-family individual data cache so peak RAM stays bounded.
+  if (exists(fam, envir = individual_cache, inherits = FALSE)) {
+    rm(list = fam, envir = individual_cache)
+    invisible(gc())
+  }
 }
 if (which_fig %in% c("all", "smd")) fig_smd()
 message("Done - figures in ", out_dir, "/")
