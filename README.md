@@ -10,7 +10,7 @@ Revised simulation study evaluating four model families (`lr`, `rf`, `mlp`, `xgb
   - Total: **101 development samples × 24 scenarios = 2,424 cells** (`MASTER_SEED = 20261217`)
 - **Paired bootstrap**: `B = 200` replicates per development sample below full cohort; `B = 500` stored at `n = 40,830` (first 200 reported, compared against 500). Seeded solely from `(MASTER_SEED, size, subsample_id, replicate)`.
 - **Primary estimator & metrics**: Honest **out-of-bag (OOB)** AUROC, OOB confusion counts (`TP, FP, TN, FN`) at risk thresholds `0.05`, `0.10` (primary), and `0.15`, pooled OOB calibration (`O/E ratio`, `cal_slope`, `ICI` via 5-knot RCS on `logit(clip(p, 1e-6, 1 - 1e-6))`), and individual stability (`MAPE`, `CII` at all 3 thresholds). **AUPRC has been removed.**
-- **Prior-probability correction sensitivity**: Applied offline to OOB predictions for the four data-level pathways (`pi_resampled` vs `pi_boot`) and `class_weight` (`-ln(w)` / effective prevalence); `focal` is uncorrected (`NaN`).
+- **Prior-probability correction sensitivity**: Applied offline to the four data-level resampling pathways (`SMOTE-NC`, `ADASYN`, `SMOTE-ENN`, `SMOTE-Tomek`) using replicate `pi_resampled` vs `pi_boot`. `No correction (original)`, `Class weighting`, and `Focal loss` are excluded.
 - **MLP training rule**: `early_stopping=False`, `max_iter=500`, `alpha = [1e-4, 1e-3, 1e-2, 1e-1, 1.0]` (75 candidates), logging any exceptions / non-finite / constant predictions to `training_failures.csv`.
 - **Storage**: Per-individual `probabilities.parquet` saved in `float32` **only at landmark sizes** (`500, 2,000, 12,000, 40,830`; ~8 GB total). Default results directory is `results_v6/` (leaves any `results_v5/` untouched).
 

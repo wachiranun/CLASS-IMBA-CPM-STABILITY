@@ -1,22 +1,21 @@
 """Generate Supplementary Tables for Prior-Probability Correction sensitivity analysis.
 
-Reads exports/sample_level_pc.csv, exports/replicate_pc_long.csv, and
-exports/overlap_summary.csv (built by scripts/make_exports_pc.py), and writes:
+Reads exports/sample_level_pc.csv, exports/replicate_pc_long.csv,
+exports/overlap_summary.csv (and exports/sample_level.csv for the optional
+paired PC-minus-Original stability comparison), and writes:
   - TABLES_DIR/prior_corrected/*.csv
   - TABLES_DIR/manuscript_tables_v3_prior_corrected.xlsx
 
 Never modifies the primary workbook tables/manuscript_tables_v3.xlsx.
 
-Pathways shown: Original (no correction, unchanged reference) + the five
-prevalence-altering pathways (Class weighting, SMOTE-NC, ADASYN, SMOTE-ENN,
-SMOTE-Tomek). Focal loss (XGB only) is excluded because pure gamma-focal loss
-is not a logit prevalence shift.
+Pathways shown: ONLY the four data-level resampling pathways (SMOTE-NC,
+ADASYN, SMOTE-ENN, SMOTE-Tomek). No correction (original), Class weighting,
+and Focal loss are excluded.
 """
 
 import sys
 from pathlib import Path
 
-import numpy as np
 import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -33,55 +32,41 @@ from scripts.make_tables import (  # noqa: E402
     _load_overlap,
 )
 
-PC_DISPLAY_PATHWAYS = [
-    "original",
-    "class_weight",
-    "smotenc",
-    "adasyn",
-    "smoteenn",
-    "smotetomek",
-]
+PC_DISPLAY_PATHWAYS = list(config.DATA_LEVEL_PATHWAYS)
 PC_ROW_PAIRS = [
     (pw, fam)
     for pw in PC_DISPLAY_PATHWAYS
     for fam in MODEL_ORDER
     if (fam, pw) not in config.NA_CELLS
 ]
-PC_ONLY_PAIRS = [(pw, fam) for pw, fam in PC_ROW_PAIRS if pw != "original"]
 
 PC_NOTE = (
-    "Prior-probability correction note (§8.7): Predicted probabilities were "
-    "recalibrated on the logit scale back to the source prevalence: "
-    "logit(p') = logit(p) - logit(pi_resampled) + logit(pi_boot) for SMOTE-NC, "
-    "ADASYN, SMOTE-ENN, and SMOTE-Tomek, and logit(p') = logit(p) - ln(w) for "
-    "Class weighting. No correction (original) is shown unchanged as reference. "
-    "Focal loss (XGB) is excluded because pure gamma-focal loss does not induce "
-    "a constant logit prevalence shift."
+    "Prior-probability correction note (§8.7): Predicted probabilities for the "
+    "four data-level resampling pathways (SMOTE-NC, ADASYN, SMOTE-ENN, "
+    "SMOTE-Tomek) were recalibrated on the logit scale back to the source "
+    "prevalence: logit(p') = logit(p) - logit(pi_resampled) + logit(pi_boot). "
+    "No correction (original), Class weighting, and Focal loss are excluded."
 )
 
 
-def _paired_sample_deltas(
-    df: pd.DataFrame, col: str, *, mode: str = "diff"
+def _paired_vs_original(
+    pc_df: pd.DataFrame, orig_df: pd.DataFrame, col: str
 ) -> pd.DataFrame:
-    """Compute paired (pathway - original) within (family, size, subsample_id)."""
-    orig = df[df["pathway"] == "original"][
+    """Compute paired (pathway_PC - Original) within (family, size, subsample_id)."""
+    orig = orig_df[orig_df["pathway"] == "original"][
         ["family", "size", "subsample_id", col]
     ].rename(columns={col: "orig_val"})
-    merged = df[df["pathway"] != "original"].merge(
+    merged = pc_df.merge(
         orig, on=["family", "size", "subsample_id"], how="inner"
     )
-    if mode == "diff":
-        merged["delta"] = merged[col] - merged["orig_val"]
-    elif mode == "ratio":
-        merged["delta"] = merged[col] / merged["orig_val"]
-    else:
-        raise ValueError(mode)
+    merged["delta"] = merged[col] - merged["orig_val"]
     return merged[["family", "pathway", "size", "subsample_id", "delta"]]
 
 
 def main() -> int:
     samp_path = config.EXPORTS_DIR / "sample_level_pc.csv"
     rep_path = config.EXPORTS_DIR / "replicate_pc_long.csv"
+    main_samp_path = config.EXPORTS_DIR / "sample_level.csv"
     if not samp_path.exists():
         print(
             f"Missing {samp_path} — run `python scripts/make_exports_pc.py` first."
@@ -93,13 +78,14 @@ def main() -> int:
     overlap = _load_overlap()
 
     samp_df = pd.read_csv(samp_path)
+    samp_df = samp_df[samp_df["pathway"].isin(PC_DISPLAY_PATHWAYS)].copy()
     present_sizes = sorted(int(s) for s in samp_df["size"].unique())
     landmark = [s for s in config.LANDMARK_SIZES if s in present_sizes]
     supp_sizes = [s for s in present_sizes if s not in config.LANDMARK_SIZES]
 
     sheets: dict[str, pd.DataFrame] = {}
 
-    # 1. Calibration after prior correction — landmark sizes (Original + 5 PC pathways)
+    # 1. Calibration after prior correction — landmark sizes (4 data-level pathways)
     cal_lm_parts = []
     for metric, label, is_log, dig in [
         ("oe_ratio", "O/E ratio", True, 2),
@@ -144,9 +130,9 @@ def main() -> int:
             cal_supp_parts, ignore_index=True
         )
 
-    # 3. Paired Raw vs Prior-Corrected calibration change (PC - Raw, 5 PC pathways)
+    # 3. Paired Calibration Raw vs Prior-Corrected (PC - Raw)
     raw_vs_pc_parts = []
-    diff_df = samp_df[samp_df["pathway"] != "original"].copy()
+    diff_df = samp_df.copy()
     diff_df["d_oe_ratio"] = diff_df["oe_ratio"] - diff_df["oe_ratio_raw"]
     diff_df["d_cal_slope"] = diff_df["cal_slope"] - diff_df["cal_slope_raw"]
     diff_df["d_ici"] = diff_df["ici"] - diff_df["ici_raw"]
@@ -162,7 +148,7 @@ def main() -> int:
             overlap,
             digits=dig,
             sd_digits=dig,
-            pairs=PC_ONLY_PAIRS,
+            pairs=PC_ROW_PAIRS,
             signed=True,
         )
         t.insert(0, "Metric", label)
@@ -171,11 +157,12 @@ def main() -> int:
         raw_vs_pc_parts, ignore_index=True
     )
 
-    # 4. OOB Classification after prior correction (landmark sizes, S5-S9 shell format)
+    # 4. OOB Classification after prior correction (landmark sizes, S5-S9 format)
     if rep_path.exists():
         rep_df = _first_n_replicates(
             pd.read_csv(rep_path), config.N_BOOTSTRAP_REPORTED
         )
+        rep_df = rep_df[rep_df["pathway"].isin(PC_DISPLAY_PATHWAYS)].copy()
         cls_ps = _compute_classification_per_sample(rep_df)
         cls_specs = [
             ("TableS_PC_Sens", "sens"),
@@ -222,30 +209,60 @@ def main() -> int:
             stab_parts.append(t)
         sheets["TableS_PC_Stability"] = pd.concat(stab_parts, ignore_index=True)
 
-        # 6. Paired difference vs Original for MAPE and CII after prior correction
-        delta_parts = []
-        for metric, label, dig in [
-            ("mape_mean", "Δ MAPE (PC − Original)", 4),
-            ("cii_005_mean", "Δ CII 0.05 (PC − Original)", 3),
-            ("cii_010_mean", "Δ CII 0.10 (PC − Original)", 3),
-            ("cii_015_mean", "Δ CII 0.15 (PC − Original)", 3),
-        ]:
-            d = _paired_sample_deltas(samp_df, metric, mode="diff")
-            t = _build_metric_shell(
-                d,
-                "delta",
-                landmark,
-                overlap,
-                digits=dig,
-                sd_digits=dig,
-                pairs=PC_ONLY_PAIRS,
-                signed=True,
+        # 6a. Paired Stability change: PC − Raw (within each data-level pathway)
+        if "mape_mean_raw" in samp_df.columns:
+            stab_raw_parts = []
+            sdiff = samp_df.copy()
+            for metric, label, dig in [
+                ("mape_mean", "Δ MAPE (PC − Raw)", 4),
+                ("cii_005_mean", "Δ CII 0.05 (PC − Raw)", 3),
+                ("cii_010_mean", "Δ CII 0.10 (PC − Raw)", 3),
+                ("cii_015_mean", "Δ CII 0.15 (PC − Raw)", 3),
+            ]:
+                sdiff[f"d_{metric}"] = sdiff[metric] - sdiff[f"{metric}_raw"]
+                t = _build_metric_shell(
+                    sdiff,
+                    f"d_{metric}",
+                    landmark,
+                    overlap,
+                    digits=dig,
+                    sd_digits=dig,
+                    pairs=PC_ROW_PAIRS,
+                    signed=True,
+                )
+                t.insert(0, "Metric", label)
+                stab_raw_parts.append(t)
+            sheets["TableS_PC_Stability_Raw_vs_PC"] = pd.concat(
+                stab_raw_parts, ignore_index=True
             )
-            t.insert(0, "Metric", label)
-            delta_parts.append(t)
-        sheets["TableS_PC_Stability_Delta"] = pd.concat(
-            delta_parts, ignore_index=True
-        )
+
+        # 6b. Paired Stability comparison: PC − Original (reads Original quietly from sample_level.csv)
+        if main_samp_path.exists():
+            orig_df = pd.read_csv(main_samp_path)
+            if (orig_df["pathway"] == "original").any() and "mape_mean" in orig_df.columns:
+                vs_orig_parts = []
+                for metric, label, dig in [
+                    ("mape_mean", "Δ MAPE (PC − Original)", 4),
+                    ("cii_005_mean", "Δ CII 0.05 (PC − Original)", 3),
+                    ("cii_010_mean", "Δ CII 0.10 (PC − Original)", 3),
+                    ("cii_015_mean", "Δ CII 0.15 (PC − Original)", 3),
+                ]:
+                    d = _paired_vs_original(samp_df, orig_df, metric)
+                    t = _build_metric_shell(
+                        d,
+                        "delta",
+                        landmark,
+                        overlap,
+                        digits=dig,
+                        sd_digits=dig,
+                        pairs=PC_ROW_PAIRS,
+                        signed=True,
+                    )
+                    t.insert(0, "Metric", label)
+                    vs_orig_parts.append(t)
+                sheets["TableS_PC_Stability_vs_Orig"] = pd.concat(
+                    vs_orig_parts, ignore_index=True
+                )
 
     # Write individual CSVs into tables/prior_corrected/
     for name, df in sheets.items():

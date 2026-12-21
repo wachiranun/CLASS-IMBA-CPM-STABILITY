@@ -2,21 +2,18 @@
 
 Reconstructs prior-corrected probabilities, OOB threshold confusion counts, and
 individual stability (MAPE, CII at 0.05/0.10/0.15) directly from stored
-probabilities.parquet, bootstrap_metrics.parquet, manifest.json, and
-best_params.json.
+probabilities.parquet, bootstrap_metrics.parquet, and manifest.json.
 
-Included pathways (PC_DISPLAY_PATHWAYS):
-  - original      (reference; unchanged, logit shift = 0)
-  - class_weight  (logit shift = ln(effective_weight))
-  - smotenc, adasyn, smoteenn, smotetomek (logit shift = logit(pi_res) - logit(pi_orig))
-Focal loss (XGB only) is excluded because pure gamma-focal loss has no
-prevalence-shift definition on the logit scale.
+Included pathways (PC_DISPLAY_PATHWAYS — the four data-level resampling methods only):
+  - smotenc, adasyn, smoteenn, smotetomek
+    (logit shift = logit(pi_resampled) - logit(pi_base))
+No correction (original), class_weight, and focal loss are excluded.
 
 Outputs (EXPORTS_DIR, default exports/):
-  - replicate_pc_long.csv          (landmark sizes; OOB TP/FP/TN/FN after PC)
-  - sample_level_pc.csv            (all 6 sizes for calibration; landmark sizes for classification & stability)
+  - replicate_pc_long.csv           (landmark sizes; OOB TP/FP/TN/FN after PC)
+  - sample_level_pc.csv             (all 6 sizes for calibration; landmark sizes for classification & stability, plus raw baselines)
   - stability_individual_pc.parquet (landmark sizes; prob_original, mape, cii_005, cii_010, cii_015 after PC)
-  - pc_shifts.parquet              (landmark sizes; exact logit shifts for replicate 0..B, used by make_figures.R)
+  - pc_shifts.parquet               (landmark sizes; exact logit shifts for replicate 0..B, used by make_figures.R)
 """
 
 import argparse
@@ -40,28 +37,18 @@ from imbstab.metrics import (  # noqa: E402
     mape_per_individual,
     thr_tag,
 )
-from imbstab.models import extract_effective_weight  # noqa: E402
 
-PC_DISPLAY_PATHWAYS = [
-    "original",
-    "class_weight",
-    "smotenc",
-    "adasyn",
-    "smoteenn",
-    "smotetomek",
-]
+PC_DISPLAY_PATHWAYS = list(config.DATA_LEVEL_PATHWAYS)
 
 
 def _compute_shift(
     pathway: str,
     pi_resampled: float,
     pi_base: float,
-    effective_weight: float,
+    effective_weight: float = 1.0,
     eps: float = config.PRIOR_CORRECTION_EPS,
 ) -> float:
     """Return the logit shift subtracted from logit(p): logit(p') = logit(p) - shift."""
-    if pathway == "original":
-        return 0.0
     if pathway in config.DATA_LEVEL_PATHWAYS:
         if not (np.isfinite(pi_resampled) and np.isfinite(pi_base)):
             return float("nan")
@@ -71,12 +58,6 @@ def _compute_shift(
             logit(np.clip(pi_resampled, eps, 1.0 - eps))
             - logit(np.clip(pi_base, eps, 1.0 - eps))
         )
-    if pathway == "class_weight":
-        if not np.isfinite(effective_weight) or effective_weight <= 0.0:
-            return float("nan")
-        if effective_weight == 1.0:
-            return 0.0
-        return float(np.log(effective_weight))
     return float("nan")
 
 
@@ -102,7 +83,6 @@ def _boot_cols(df: pd.DataFrame, max_boot: int | None = None) -> list[str]:
 def _process_cell(family: str, pathway: str, size: int, sid: int):
     """Compute offline PC summaries, shifts, OOB counts, and individual stability for one cell."""
     s = io.load_cell_summary(family, pathway, size, sid)
-    is_orig = pathway == "original"
 
     sample_row: dict[str, object] = {
         "family": family,
@@ -110,14 +90,18 @@ def _process_cell(family: str, pathway: str, size: int, sid: int):
         "size": int(size),
         "subsample_id": int(sid),
         "n_replicates_used": s.get("n_replicates_used"),
-        # Prior-corrected OOB calibration (equals raw for original reference)
-        "oe_ratio": s.get("oe_ratio") if is_orig else s.get("oe_ratio_pc"),
-        "cal_slope": s.get("cal_slope") if is_orig else s.get("cal_slope_pc"),
-        "ici": s.get("ici") if is_orig else s.get("ici_pc"),
-        # Raw OOB calibration retained alongside for Raw-vs-PC comparison tables
+        # Prior-corrected OOB calibration
+        "oe_ratio": s.get("oe_ratio_pc"),
+        "cal_slope": s.get("cal_slope_pc"),
+        "ici": s.get("ici_pc"),
+        # Raw baselines retained for Raw-vs-PC comparison tables
         "oe_ratio_raw": s.get("oe_ratio"),
         "cal_slope_raw": s.get("cal_slope"),
         "ici_raw": s.get("ici"),
+        "mape_mean_raw": s.get("mape_mean"),
+        "cii_005_mean_raw": s.get("cii_005_mean"),
+        "cii_010_mean_raw": s.get("cii_010_mean"),
+        "cii_015_mean_raw": s.get("cii_015_mean"),
     }
     if size == config.FULL_SIZE:
         for base_k, pc_k in [
@@ -125,7 +109,7 @@ def _process_cell(family: str, pathway: str, size: int, sid: int):
             ("oob_cal_slope_boot_sd", "oob_cal_slope_pc_boot_sd"),
             ("oob_ici_boot_sd", "oob_ici_pc_boot_sd"),
         ]:
-            sample_row[base_k] = s.get(base_k) if is_orig else s.get(pc_k)
+            sample_row[base_k] = s.get(pc_k)
 
     # Only landmark sizes store probabilities.parquet
     prob_path = io.cell_dir(family, pathway, size, sid) / "probabilities.parquet"
@@ -139,7 +123,6 @@ def _process_cell(family: str, pathway: str, size: int, sid: int):
     probs = io.load_probabilities(family, pathway, size, sid)
     boot_df = io.load_bootstrap_metrics(family, pathway, size, sid).sort_values("replicate")
     manifest = io.load_manifest(family, pathway, size, sid)
-    best_params = io.load_best_params(family, pathway, size, sid)
 
     bcols = _boot_cols(probs, max_boot=config.N_BOOTSTRAP_REPORTED)
     n_rep = len(bcols)
@@ -148,8 +131,7 @@ def _process_cell(family: str, pathway: str, size: int, sid: int):
     # Developed-model shift (replicate 0)
     pi_orig_dev = float(manifest.get("pi_original", float(np.mean(y_arr))))
     pi_res_dev = float(manifest.get("pi_resampled", pi_orig_dev))
-    w_dev = extract_effective_weight(family, pathway, best_params, y_series)
-    dev_shift = _compute_shift(pathway, pi_res_dev, pi_orig_dev, w_dev)
+    dev_shift = _compute_shift(pathway, pi_res_dev, pi_orig_dev)
 
     p_orig_raw = probs["prob_original"].to_numpy(dtype=np.float64)
     p_orig_pc = _apply_shift(p_orig_raw, dev_shift)
@@ -173,8 +155,7 @@ def _process_cell(family: str, pathway: str, size: int, sid: int):
         brow = boot_sub.iloc[idx]
         pi_boot = float(brow["pi_boot"])
         pi_res = float(brow["pi_resampled"])
-        eff_w = float(brow["effective_weight"])
-        r_shift = _compute_shift(pathway, pi_res, pi_boot, eff_w)
+        r_shift = _compute_shift(pathway, pi_res, pi_boot)
         shift_rows.append(
             {
                 "family": family,
@@ -260,12 +241,12 @@ def main() -> int:
     config.EXPORTS_DIR.mkdir(parents=True, exist_ok=True)
     cells = list(io.completed_cells(pathways=PC_DISPLAY_PATHWAYS))
     if not cells:
-        print(f"No completed cells found under {config.RESULTS_DIR}.")
+        print(f"No completed data-level cells found under {config.RESULTS_DIR}.")
         return 1
 
     print(
         f"Computing offline prior-probability correction exports for "
-        f"{len(cells)} cells (n_jobs={args.n_jobs})..."
+        f"{len(cells)} data-level cells (n_jobs={args.n_jobs})..."
     )
     results = Parallel(n_jobs=args.n_jobs, prefer="threads", verbose=0)(
         delayed(_process_cell)(fam, pw, sz, sid) for fam, pw, sz, sid in cells

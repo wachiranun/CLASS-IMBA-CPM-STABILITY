@@ -96,11 +96,13 @@ def _apply_prior_correction_oob(
     pi_boot: float,
     effective_weight: float,
 ) -> np.ndarray | None:
-    """Apply prior-probability correction for OOB sensitivity (§8.7)."""
-    if pathway in config.DATA_LEVEL_PATHWAYS:
+    """Apply prior-probability correction for OOB sensitivity (§8.7).
+
+    Applied only to the four data-level resampling pathways (SMOTE-NC, ADASYN,
+    SMOTE-ENN, SMOTE-Tomek). Returns None for original, class_weight, and focal.
+    """
+    if pathway in config.PRIOR_CORRECTION_PATHWAYS and pathway in config.DATA_LEVEL_PATHWAYS:
         return prior_correct(p_oob, pi_resampled, pi_boot)
-    if pathway == "class_weight":
-        return prior_correct_by_weight(p_oob, effective_weight)
     return None
 
 

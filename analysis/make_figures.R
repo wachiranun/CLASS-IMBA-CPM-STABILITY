@@ -847,10 +847,9 @@ fig_smd <- function(reference_family = "lr") {
 # Reads exports/sample_level_pc.csv, exports/replicate_pc_long.csv,
 # exports/stability_individual_pc.parquet, and exports/pc_shifts.parquet
 # (built offline by scripts/make_exports_pc.py from results_v6/).
-# Shows Original (no correction, unchanged reference) + 5 corrected pathways
-# (Class weight, SMOTENC, ADASYN, SMOTEENN, SMOTETomek); Focal loss excluded.
-PC_PATHWAYS <- c("original", "class_weight", "smotenc", "adasyn",
-                 "smoteenn", "smotetomek")
+# Shows ONLY the four data-level resampling pathways (SMOTENC, ADASYN,
+# SMOTEENN, SMOTETomek); Original, Class weight, and Focal loss are excluded.
+PC_PATHWAYS <- DATA_LEVEL
 pc_pathways <- function(family) {
   PC_PATHWAYS[!map_lgl(PC_PATHWAYS, ~ is_na_cell(family, .x))]
 }
@@ -907,9 +906,9 @@ across_samples_log <- function(x, rho = 0) {
 }
 
 PC_TREND_SUBTITLE <- paste0(
-  "After prior-probability correction (Original unchanged as reference; ",
-  "Focal loss excluded).\nSymbols: mean over ", N_SAMPLES,
-  " development samples; bars: 95% CI; shaded: full cohort (95% MCI).")
+  "Four data-level resampling pathways after prior-probability correction ",
+  "(Original, Class weight, Focal loss excluded).\nSymbols: mean over ",
+  N_SAMPLES, " development samples; bars: 95% CI; shaded: full cohort (95% MCI).")
 
 fig_pc_calibration_trends <- function() {
   sl <- load_sample_level_pc()
@@ -1011,9 +1010,9 @@ fig_pc_classification <- function() {
         "Out-of-bag classification after prior-probability correction (threshold %.2f)",
         thr),
       subtitle = paste0(
-        "Landmark development sample sizes; Original unchanged as reference; ",
-        "Focal loss excluded.\nSymbols: mean over ", N_SAMPLES,
-        " development samples; bars: 95% CI; shaded: full cohort (95% MCI)."),
+        "Landmark sizes; four data-level resampling pathways after prior-probability ",
+        "correction (Original, Class weight, Focal excluded).\nSymbols: mean over ",
+        N_SAMPLES, " development samples; bars: 95% CI; shaded: full cohort (95% MCI)."),
       bounds = c(0, 100)) +
       scale_x_log10(breaks = LANDMARK_SIZES, labels = size_tick(LANDMARK_SIZES))
     save_fig(p, paste0("supp_pc_classification_trends_t", thr_tag(thr)),
@@ -1097,9 +1096,10 @@ fig_pc_calibration <- function(family, boots_per_sample = 10) {
          title = paste0("Calibration stability after prior-probability correction - ",
                         FAMILY_LABELS[family]),
          subtitle = paste0(
-           "Original unchanged as reference; Focal loss excluded. Bold: ",
-           "developed models; light: bootstrap models.\nNumbers: prior-corrected ",
-           "out-of-bag O/E ratio, calibration slope and ICI, mean (between-sample SD).")) +
+           "Four data-level pathways after prior correction (Original, Class weight, ",
+           "Focal excluded). Bold: developed models; light: bootstrap models.\n",
+           "Numbers: prior-corrected out-of-bag O/E ratio, calibration slope and ICI, ",
+           "mean (between-sample SD).")) +
     theme_pub
   if (!is.null(labels)) {
     p <- p + geom_text(data = labels, aes(x = .03, y = .97, label = label),
@@ -1171,7 +1171,7 @@ fig_pc_stability <- function(family, per_sample = 25, band_per_sample = 250) {
          title = paste0("Prediction stability after prior-probability correction - ",
                         FAMILY_LABELS[family]),
          subtitle = paste0(
-           "Original unchanged as reference; Focal loss excluded. Points: ",
+           "Four data-level pathways after prior correction. Points: ",
            per_sample * N_SAMPLES, " individuals per panel with their ", N_BOOT,
            " bootstrap predictions.\nDashed: smoothed 2.5th and 97.5th ",
            "percentiles of an individual's prior-corrected bootstrap predictions.")) +
@@ -1225,7 +1225,7 @@ fig_pc_mape <- function(family) {
          title = paste0("MAPE after prior-probability correction - ",
                         FAMILY_LABELS[family]),
          subtitle = paste0(
-           "Original unchanged as reference; Focal loss excluded. Points: ",
+           "Four data-level pathways after prior correction. Points: ",
            POINTS_PER_PANEL, " individuals per panel.\nNumbers: mean MAPE of a ",
            "development sample, mean (between-sample SD).")) +
     theme_pub
@@ -1274,7 +1274,7 @@ fig_pc_cii <- function(family, threshold = MAIN_THRESHOLD) {
            "Classification instability after prior correction (threshold %.2f) - %s",
            threshold, FAMILY_LABELS[family]),
          subtitle = paste0(
-           "Original unchanged as reference; Focal loss excluded; dotted line: ",
+           "Four data-level pathways after prior correction; dotted line: ",
            "threshold.\nNumbers: mean CII of a development sample, mean ",
            "(between-sample SD), and % at or above threshold.")) +
     theme_pub

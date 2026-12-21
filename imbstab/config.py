@@ -31,11 +31,10 @@ PATHWAYS = [
     "smotenc", "adasyn", "smoteenn", "smotetomek",
 ]
 DATA_LEVEL_PATHWAYS = ["smotenc", "adasyn", "smoteenn", "smotetomek"]
-# Prior-probability correction sensitivity analysis (§8.7): applied to the
-# four data-level pathways (using replicate pi_resampled vs pi_boot) and
-# class_weight (using effective prevalence / -ln(w)). Focal loss is pure
-# gamma-focal (no alpha term) and is left uncorrected (NaN).
-PRIOR_CORRECTION_PATHWAYS = DATA_LEVEL_PATHWAYS + ["class_weight"]
+# Prior-probability correction sensitivity analysis (§8.7): applied ONLY to
+# the four data-level resampling pathways (using replicate pi_resampled vs
+# pi_boot). Original (no correction), class_weight, and focal are excluded.
+PRIOR_CORRECTION_PATHWAYS = list(DATA_LEVEL_PATHWAYS)
 
 # sklearn's MLPClassifier supports neither class_weight nor sample_weight:
 # the cell is declared not applicable rather than silently skipped.
